@@ -3,9 +3,14 @@ name = "agent-service"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "aiosqlite>=0.21",
     "fastapi>=0.165.0",
     "httpx>=0.28.1",
     "langchain-openai>=1.8.5",
+    "langgraph>=1.0",
+    "langgraph-checkpoint-sqlite>=3.0",
+    "pydantic-settings>=2.0",
+    "qdrant-client>=1.14",
     "uvicorn>=0.54.0",
 ]
 
@@ -13,3 +18,6 @@ dependencies = [
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

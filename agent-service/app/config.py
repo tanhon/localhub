@@ -1,0 +1,58 @@
+from pathlib import Path
+
+from pydantic import Field, HttpUrl, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+SERVICE_DIR = Path(__file__).resolve().parents[1]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=SERVICE_DIR / ".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    localhub_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8080")
+    qdrant_url: HttpUrl = HttpUrl("http://127.0.0.1:6333")
+    qdrant_collection: str = "localhub_rules"
+    agent_sqlite_path: Path = Path("data/agent_service.sqlite3")
+    dashscope_base_url: HttpUrl | None = None
+    dashscope_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    llm_model: str = "qwen-plus"
+    embedding_model: str = "text-embedding-v4"
+    allowed_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:8000"])
+    request_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    llm_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("localhub_base_url", "qdrant_url", "dashscope_base_url")
+    @classmethod
+    def validate_base_url(cls, url: HttpUrl | None) -> HttpUrl | None:
+        if url is not None and (
+            url.username is not None
+            or url.password is not None
+            or url.query is not None
+            or url.fragment is not None
+        ):
+            raise ValueError("服务地址必须去掉凭据、查询参数和片段")
+        return url
+
+    @field_validator("agent_sqlite_path")
+    @classmethod
+    def resolve_sqlite_path(cls, path: Path) -> Path:
+        # 相对路径始终以 agent-service 为基准，启动目录变化时仍指向同一个文件。
+        return SERVICE_DIR / path
+
+    def safe_summary(self) -> dict[str, str | bool]:
+        # 健康接口只输出明确列出的字段，新增配置不会自动出现在响应里。
+        return {
+            "localhub_base_url": str(self.localhub_base_url).rstrip("/"),
+            "qdrant_url": str(self.qdrant_url).rstrip("/"),
+            "qdrant_collection": self.qdrant_collection,
+            "llm_model": self.llm_model,
+            "embedding_model": self.embedding_model,
+            "dashscope_api_key_configured": bool(self.dashscope_api_key),
+        }

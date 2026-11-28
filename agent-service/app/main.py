@@ -1,0 +1,86 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from time import perf_counter
+from typing import Literal, TypedDict
+
+import httpx
+from fastapi import FastAPI, Request, Response
+
+from app.config import Settings
+
+
+class DependencyStatus(TypedDict):
+    status: Literal["ok", "unreachable", "timeout", "http_error"]
+    status_code: int | None
+    elapsed_ms: float
+
+
+async def probe(client: httpx.AsyncClient, url: str) -> DependencyStatus:
+    start = perf_counter()
+    status_code = None
+    status: Literal["ok", "unreachable", "timeout", "http_error"]
+    try:
+        response = await client.get(url)
+        status_code = response.status_code
+        status = "ok" if response.is_success else "http_error"
+    except httpx.TimeoutException:
+        status = "timeout"
+    except httpx.RequestError:
+        status = "unreachable"
+
+    return {
+        "status": status,
+        "status_code": status_code,
+        "elapsed_ms": round((perf_counter() - start) * 1000, 2),
+    }
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        config = settings if settings is not None else Settings()
+        # 启动时创建连接池，关闭服务时统一释放。回环地址直连本机服务。
+        async with httpx.AsyncClient(
+            base_url=str(config.localhub_base_url),
+            timeout=config.request_timeout_seconds,
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            app.state.settings = config
+            app.state.http_client = client
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.get("/health")
+    async def health(request: Request) -> dict[str, str | dict[str, str | bool]]:
+        config: Settings = request.app.state.settings
+        return {"status": "ok", "config": config.safe_summary()}
+
+    @app.get("/health/dependencies")
+    async def health_dependencies(
+        request: Request, response: Response
+    ) -> dict[str, str | dict[str, DependencyStatus]]:
+        config: Settings = request.app.state.settings
+        client: httpx.AsyncClient = request.app.state.http_client
+        localhub, qdrant = await asyncio.gather(
+            probe(client, "/actuator/health"),
+            probe(client, f"{str(config.qdrant_url).rstrip('/')}/readyz"),
+        )
+        ready = localhub["status"] == qdrant["status"] == "ok"
+        if not ready:
+            response.status_code = 503
+        return {
+            "status": "ok" if ready else "degraded",
+            "dependencies": {"localhub": localhub, "qdrant": qdrant},
+        }
+
+    return app
+
+
+app = create_app()

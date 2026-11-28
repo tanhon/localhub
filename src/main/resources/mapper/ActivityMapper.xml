@@ -1,0 +1,275 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.activity.mapper.ActivityMapper">
+
+    <!-- 只更新本次传入的字段，不将整份旧实体写回数据库 -->
+    <update id="updateEditableFields">
+        UPDATE activity
+        <set>
+            <if test="request.categoryId != null">
+                category_id = #{activity.categoryId},
+            </if>
+            <if test="request.venueId != null">
+                venue_id = #{activity.venueId},
+            </if>
+            <if test="request.title != null">
+                title = #{activity.title},
+            </if>
+            <if test="request.summary != null">
+                summary = #{activity.summary},
+            </if>
+            <if test="request.description != null">
+                description = #{activity.description},
+            </if>
+            <if test="request.coverUrl != null">
+                cover_url = #{activity.coverUrl},
+            </if>
+            updated_at = #{activity.updatedAt}
+        </set>
+        WHERE id = #{activity.id}
+            AND status = #{activity.status}
+            AND status IN ('DRAFT', 'PUBLISHED')
+    </update>
+
+    <resultMap id="adminActivityListRowMap"
+               type="com.localhub.activity.mapper.model.AdminActivityListRow">
+        <id column="id" property="id"/>
+        <result column="category_id" property="categoryId"/>
+        <result column="category_name" property="categoryName"/>
+        <result column="venue_id" property="venueId"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="creator_id" property="creatorId"/>
+        <result column="title" property="title"/>
+        <result column="summary" property="summary"/>
+        <result column="cover_url" property="coverUrl"/>
+        <result column="status" property="status"/>
+        <result column="published_at" property="publishedAt"/>
+        <result column="created_at" property="createdAt"/>
+        <result column="updated_at" property="updatedAt"/>
+    </resultMap>
+
+    <resultMap id="publicActivityListRowMap"
+               type="com.localhub.activity.mapper.model.PublicActivityListRow">
+        <id column="id" property="id"/>
+        <result column="title" property="title"/>
+        <result column="summary" property="summary"/>
+        <result column="cover_url" property="coverUrl"/>
+        <result column="category_id" property="categoryId"/>
+        <result column="category_name" property="categoryName"/>
+        <result column="venue_id" property="venueId"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="city" property="city"/>
+        <result column="district" property="district"/>
+        <result column="address" property="address"/>
+        <result column="next_session_start_time" property="nextSessionStartTime"/>
+    </resultMap>
+
+    <resultMap id="publicActivityDetailRowMap"
+               type="com.localhub.activity.mapper.model.PublicActivityDetailRow">
+        <id column="id" property="id"/>
+        <result column="detail_version" property="detailVersion"/>
+        <result column="title" property="title"/>
+        <result column="summary" property="summary"/>
+        <result column="description" property="description"/>
+        <result column="cover_url" property="coverUrl"/>
+        <result column="category_id" property="categoryId"/>
+        <result column="category_name" property="categoryName"/>
+        <result column="category_icon_url" property="categoryIconUrl"/>
+        <result column="venue_id" property="venueId"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="city" property="city"/>
+        <result column="district" property="district"/>
+        <result column="address" property="address"/>
+        <result column="venue_description" property="venueDescription"/>
+        <result column="contact_phone" property="contactPhone"/>
+        <result column="published_at" property="publishedAt"/>
+    </resultMap>
+
+    <sql id="adminActivityConditions">
+        <where>
+            <if test="query.keyword != null">
+                AND a.title LIKE CONCAT('%', #{query.keyword}, '%')
+            </if>
+            <if test="query.status != null">
+                AND a.status = #{query.status}
+            </if>
+            <if test="query.categoryId != null">
+                AND a.category_id = #{query.categoryId}
+            </if>
+            <if test="query.venueId != null">
+                AND a.venue_id = #{query.venueId}
+            </if>
+            <if test="query.creatorId != null">
+                AND a.creator_id = #{query.creatorId}
+            </if>
+        </where>
+    </sql>
+
+    <sql id="publicVisibleSessionConditions">
+        s.status = 'SCHEDULED'
+        AND s.start_time &gt; #{now}
+        AND s.booking_end_time &gt; #{now}
+    </sql>
+
+    <sql id="publicActivityConditions">
+        <where>
+            a.status = 'PUBLISHED'
+            AND <include refid="publicVisibleSessionConditions"/>
+            <if test="criteria.keyword != null">
+                AND (
+                    a.title LIKE CONCAT('%', #{criteria.keyword}, '%')
+                    OR a.summary LIKE CONCAT('%', #{criteria.keyword}, '%')
+                )
+            </if>
+            <if test="criteria.categoryId != null">
+                AND a.category_id = #{criteria.categoryId}
+            </if>
+            <if test="criteria.city != null">
+                AND v.city = #{criteria.city}
+            </if>
+            <if test="criteria.district != null">
+                AND v.district = #{criteria.district}
+            </if>
+            <if test="criteria.beginTime != null">
+                AND s.start_time &gt;= #{criteria.beginTime}
+            </if>
+            <if test="criteria.endTimeExclusive != null">
+                AND s.start_time &lt; #{criteria.endTimeExclusive}
+            </if>
+        </where>
+    </sql>
+
+    <select id="countForAdmin" resultType="long">
+        SELECT
+            COUNT(*)
+        FROM activity a
+        <include refid="adminActivityConditions"/>
+    </select>
+
+    <select id="selectPageForAdmin" resultMap="adminActivityListRowMap">
+        SELECT
+            a.id,
+            a.category_id,
+            c.name AS category_name,
+            a.venue_id,
+            v.name AS venue_name,
+            a.creator_id,
+            a.title,
+            a.summary,
+            a.cover_url,
+            a.status,
+            a.published_at,
+            a.created_at,
+            a.updated_at
+        FROM activity a
+        INNER JOIN activity_category c
+            ON c.id = a.category_id
+        INNER JOIN venue v
+            ON v.id = a.venue_id
+        <include refid="adminActivityConditions"/>
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT #{offset}, #{query.pageSize}
+    </select>
+
+    <select id="countPublishedForPublic" resultType="long">
+        SELECT
+            COUNT(DISTINCT a.id)
+        FROM activity a
+        INNER JOIN venue v
+            ON v.id = a.venue_id
+        INNER JOIN activity_session s
+            ON s.activity_id = a.id
+        <include refid="publicActivityConditions"/>
+    </select>
+
+    <select id="selectPublishedPageForPublic" resultMap="publicActivityListRowMap">
+        SELECT
+            a.id,
+            a.title,
+            a.summary,
+            a.cover_url,
+            a.category_id,
+            c.name AS category_name,
+            a.venue_id,
+            v.name AS venue_name,
+            v.city,
+            v.district,
+            v.address,
+            MIN(s.start_time) AS next_session_start_time
+        FROM activity a
+        INNER JOIN activity_category c
+            ON c.id = a.category_id
+        INNER JOIN venue v
+            ON v.id = a.venue_id
+        INNER JOIN activity_session s
+            ON s.activity_id = a.id
+        <include refid="publicActivityConditions"/>
+        GROUP BY a.id, a.title, a.summary, a.cover_url, a.category_id, c.name, a.venue_id, v.name, v.city, v.district, v.address
+        ORDER BY next_session_start_time ASC, a.id ASC
+        LIMIT #{offset}, #{criteria.pageSize}
+    </select>
+
+    <sql id="publicActivityDetailVersion">
+        SHA2(CONCAT_WS('|', a.category_id, a.venue_id, a.updated_at, c.updated_at, v.updated_at), 256)
+    </sql>
+
+    <sql id="publicActivityDetailSource">
+        FROM activity a
+        INNER JOIN activity_category c ON c.id = a.category_id
+        INNER JOIN venue v ON v.id = a.venue_id
+    </sql>
+
+    <select id="selectPublishedDetailVersionById" resultType="string">
+        SELECT <include refid="publicActivityDetailVersion"/>
+        <include refid="publicActivityDetailSource"/>
+        WHERE a.id = #{id}
+            AND a.status = 'PUBLISHED'
+    </select>
+
+    <select id="selectPublishedLiveById" resultType="com.localhub.activity.mapper.model.PublicActivityLiveRow">
+        SELECT
+            <include refid="publicActivityDetailVersion"/> AS detailVersion,
+            s.id AS sessionId,
+            s.start_time AS startTime,
+            s.end_time AS endTime,
+            s.booking_start_time AS bookingStartTime,
+            s.booking_end_time AS bookingEndTime,
+            s.location_detail AS locationDetail,
+            s.capacity,
+            s.remaining_capacity AS remainingCapacity
+        <include refid="publicActivityDetailSource"/>
+        LEFT JOIN activity_session s
+            ON s.activity_id = a.id
+            AND <include refid="publicVisibleSessionConditions"/>
+        WHERE a.id = #{id}
+            AND a.status = 'PUBLISHED'
+        ORDER BY s.start_time, s.id
+    </select>
+
+    <select id="selectPublishedDetailById" resultMap="publicActivityDetailRowMap">
+        SELECT
+            a.id,
+            <include refid="publicActivityDetailVersion"/> AS detail_version,
+            a.title,
+            a.summary,
+            a.description,
+            a.cover_url,
+            a.category_id,
+            c.name AS category_name,
+            c.icon_url AS category_icon_url,
+            a.venue_id,
+            v.name AS venue_name,
+            v.city,
+            v.district,
+            v.address,
+            v.description AS venue_description,
+            v.contact_phone,
+            a.published_at
+        <include refid="publicActivityDetailSource"/>
+        WHERE a.id = #{id}
+            AND a.status = 'PUBLISHED'
+    </select>
+
+</mapper>

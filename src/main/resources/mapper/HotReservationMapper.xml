@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.hotreservation.mapper.HotReservationMapper">
+
+    <resultMap id="hotStateMap" type="com.localhub.hotreservation.domain.HotState">
+        <constructor>
+            <idArg column="session_id" javaType="_long"/>
+            <arg column="phase" javaType="string"/>
+            <arg column="generation" javaType="_long"/>
+            <arg column="consumer_fence" javaType="_long"/>
+            <arg column="processed_offset" javaType="_long"/>
+            <arg column="barrier_id" javaType="string"/>
+            <arg column="barrier_after" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="hotResultMap" type="com.localhub.hotreservation.domain.HotResult">
+        <constructor>
+            <idArg column="session_id" javaType="_long"/>
+            <idArg column="request_id" javaType="string"/>
+            <arg column="user_id" javaType="_long"/>
+            <arg column="command_type" javaType="string"/>
+            <arg column="target_id" javaType="long"/>
+            <arg column="generation" javaType="_long"/>
+            <arg column="stream_offset" javaType="_long"/>
+            <arg column="status" javaType="string"/>
+            <arg column="reason" javaType="string"/>
+            <arg column="business_id" javaType="long"/>
+            <arg column="remaining_capacity" javaType="_int"/>
+            <arg column="waiting_count" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="stateColumns">
+        session_id, phase, generation, consumer_fence, processed_offset, barrier_id, barrier_after
+    </sql>
+
+    <sql id="resultColumns">
+        session_id, request_id, user_id, command_type, target_id, generation,
+        stream_offset, status, reason, business_id, remaining_capacity, waiting_count
+    </sql>
+
+    <select id="selectState" resultMap="hotStateMap">
+        SELECT <include refid="stateColumns"/>
+        FROM hot_session_control
+        WHERE session_id = #{sessionId}
+    </select>
+
+    <select id="selectStateForUpdate" resultMap="hotStateMap" flushCache="true" useCache="false">
+        SELECT <include refid="stateColumns"/>
+        FROM hot_session_control
+        WHERE session_id = #{sessionId}
+        FOR UPDATE
+    </select>
+
+    <select id="selectHotspotSessionIds" resultType="long">
+        SELECT session_id
+        FROM hot_session_control
+        WHERE phase IN ('PENDING', 'INITIALIZING', 'READY', 'DRAINING', 'PAUSED', 'RECOVERY_DRAINING', 'RECOVERED')
+        ORDER BY session_id
+    </select>
+
+    <select id="selectMaintenanceSessionIds" resultType="long">
+        SELECT h.session_id
+        FROM hot_session_control h JOIN activity_session s ON s.id = h.session_id
+        WHERE h.phase NOT IN ('RETIRED', 'DISABLED', 'PENDING')
+            OR (h.phase = 'DISABLED' AND s.end_time &lt; #{retireBefore})
+        ORDER BY h.session_id
+    </select>
+
+    <select id="selectResult" resultMap="hotResultMap">
+        SELECT <include refid="resultColumns"/>
+        FROM hot_command_result
+        WHERE session_id = #{sessionId}
+            AND request_id = #{requestId}
+    </select>
+
+    <insert id="insertResult">
+        INSERT INTO hot_command_result (<include refid="resultColumns"/>)
+        VALUES (#{result.sessionId}, #{result.requestId}, #{result.userId}, #{result.commandType},
+                #{result.targetId}, #{result.generation}, #{result.streamOffset}, #{result.status},
+                #{result.reason}, #{result.businessId}, #{result.remainingCapacity}, #{result.waitingCount})
+    </insert>
+
+    <select id="selectUnsyncedResults" resultMap="hotResultMap">
+        SELECT <include refid="resultColumns"/>
+        FROM hot_command_result
+        WHERE session_id = #{sessionId}
+            AND redis_synced = FALSE
+        ORDER BY stream_offset
+        LIMIT 256
+    </select>
+
+    <select id="selectSyncQueueStatus" resultType="com.localhub.hotreservation.mapper.HotReservationMapper$SyncQueueStatus"
+            timeout="2">
+        SELECT totals.pendingCount, oldest.request_id AS oldestRequestId, oldest.created_at AS oldestCreatedAt
+        FROM (
+            SELECT COUNT(*) AS pendingCount
+            FROM hot_command_result
+            WHERE redis_synced = FALSE AND session_id = #{sessionId}
+        ) totals
+        LEFT JOIN (
+            SELECT request_id, created_at
+            FROM hot_command_result
+            WHERE redis_synced = FALSE AND session_id = #{sessionId}
+            ORDER BY stream_offset
+            LIMIT 1
+        ) oldest ON TRUE
+    </select>
+
+    <select id="selectStoredRequestStatus" resultType="com.localhub.hotreservation.mapper.HotReservationMapper$StoredRequestStatus"
+            timeout="2">
+        SELECT redis_synced AS redisSynced, status, reason, stream_offset AS streamOffset, created_at AS createdAt
+        FROM hot_command_result
+        WHERE session_id = #{sessionId} AND request_id = #{requestId}
+    </select>
+
+    <update id="markResultsSynced">
+        UPDATE hot_command_result
+        SET redis_synced = TRUE
+        WHERE session_id = #{sessionId}
+            AND request_id IN
+        <foreach collection="requestIds" item="requestId" open="(" separator="," close=")">
+            #{requestId}
+        </foreach>
+    </update>
+
+</mapper>

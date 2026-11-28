@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.reservation.mapper.ReservationOrderMapper">
+
+    <resultMap id="reservationListRowMap" type="com.localhub.reservation.mapper.model.ReservationListRow">
+        <id column="id" property="id"/>
+        <result column="session_id" property="sessionId"/>
+        <result column="activity_id" property="activityId"/>
+        <result column="activity_title" property="activityTitle"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="start_time" property="startTime"/>
+        <result column="end_time" property="endTime"/>
+        <result column="status" property="status"/>
+        <result column="reserved_at" property="reservedAt"/>
+        <result column="cancelled_at" property="cancelledAt"/>
+    </resultMap>
+
+    <!-- 总数和列表共用同一筛选条件，用户ID必须在SQL层限制，状态为空时不过滤状态 -->
+    <sql id="ownedReservationConditions">
+        WHERE ro.user_id = #{userId}
+        <if test="query.status != null">
+            AND ro.status = #{query.status}
+        </if>
+    </sql>
+
+    <!-- 先统计符合条件的总数，供Service计算总页数和判断是否需要查询当前页 -->
+    <select id="countForUser" resultType="long">
+        SELECT
+            COUNT(*)
+        FROM reservation_order ro
+        <include refid="ownedReservationConditions"/>
+    </select>
+
+    <!-- 多对一关联不会放大订单行数，左连接保留历史订单；按时间和ID排序保证翻页顺序稳定 -->
+    <select id="selectPageForUser" resultMap="reservationListRowMap">
+        SELECT
+            ro.id,
+            ro.session_id,
+            s.activity_id,
+            a.title AS activity_title,
+            v.name AS venue_name,
+            s.start_time,
+            s.end_time,
+            ro.status,
+            ro.reserved_at,
+            ro.cancelled_at
+        FROM reservation_order ro
+        LEFT JOIN activity_session s
+            ON s.id = ro.session_id
+        LEFT JOIN activity a
+            ON a.id = s.activity_id
+        LEFT JOIN venue v
+            ON v.id = a.venue_id
+        <include refid="ownedReservationConditions"/>
+        ORDER BY ro.reserved_at DESC, ro.id DESC
+        LIMIT #{offset}, #{query.pageSize}
+    </select>
+
+    <!-- 预约详情字段映射，与列表映射分开，避免修改详情时影响列表 -->
+    <resultMap id="reservationDetailRowMap"
+               type="com.localhub.reservation.mapper.model.ReservationDetailRow">
+        <id column="id" property="id"/>
+        <result column="session_id" property="sessionId"/>
+        <result column="activity_id" property="activityId"/>
+        <result column="activity_title" property="activityTitle"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="city" property="city"/>
+        <result column="district" property="district"/>
+        <result column="address" property="address"/>
+        <result column="location_detail" property="locationDetail"/>
+        <result column="start_time" property="startTime"/>
+        <result column="end_time" property="endTime"/>
+        <result column="status" property="status"/>
+        <result column="reserved_at" property="reservedAt"/>
+        <result column="cancelled_at" property="cancelledAt"/>
+    </resultMap>
+
+    <!-- 必须同时限制订单ID和用户ID，不能只凭订单ID返回详情 -->
+    <select id="selectDetailForUser" resultMap="reservationDetailRowMap">
+        SELECT
+            ro.id,
+            ro.session_id,
+            s.activity_id,
+            a.title AS activity_title,
+            v.name AS venue_name,
+            v.city,
+            v.district,
+            v.address,
+            s.location_detail,
+            s.start_time,
+            s.end_time,
+            ro.status,
+            ro.reserved_at,
+            ro.cancelled_at
+        FROM reservation_order ro
+        LEFT JOIN activity_session s
+            ON s.id = ro.session_id
+        LEFT JOIN activity a
+            ON a.id = s.activity_id
+        LEFT JOIN venue v
+            ON v.id = a.venue_id
+        WHERE ro.id = #{reservationId}
+            AND ro.user_id = #{userId}
+    </select>
+
+</mapper>

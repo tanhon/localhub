@@ -1,0 +1,99 @@
+spring:
+  application:
+    name: localhub-core
+
+  task:
+    scheduling:
+      thread-name-prefix: localhub-scheduling-
+      pool:
+        size: 4
+
+  rabbitmq:
+    host: 127.0.0.1
+    port: 5672
+    username: localhub
+    password: ${LOCALHUB_RABBITMQ_PASSWORD}
+    virtual-host: /
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      type: direct
+      direct:
+        prefetch: 1
+  data:
+    redis:
+      cluster:
+        nodes: "${LOCALHUB_REDIS_CLUSTER_NODES:127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003}"
+      connect-timeout: 500ms
+      timeout: 200ms
+      lettuce:
+        cluster:
+          refresh:
+            period: 30s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+
+
+localhub:
+  hot-reservation:
+    # 执行 schema.sql 确保热点表存在，并准备三副本 Stream 后启用。
+    enabled: false
+    session-ids: [5371, 5375]
+    publish-window-ms: 5000
+    confirm-timeout-ms: 2000
+    max-pending: 5000
+    warmup-interval-ms: 60000
+    maintenance-interval-ms: 150
+    stream-host: localhost
+    stream-port: 5552
+    # 生产配置填写全部可达引导节点，例如 [mq1:5552, mq2:5552, mq3:5552]。
+    stream-nodes: []
+    stream-prefix: localhub.hot.
+    replicas: 3
+
+  activity:
+    detail-warmup:
+      # enabled 仅控制预热 Job。activity-ids 同时指定短时快照名单
+      enabled: false
+      activity-ids: []
+      interval-ms: 60000
+
+  messaging:
+    rabbitmq:
+      enabled: false
+      allocation-partitions: 1
+      allocation-consumer:
+        enabled: false
+        dead-letter-consumers-per-queue: 1
+
+  outbox:
+    jdbc:
+      transaction-timeout-seconds: 2
+
+    processing:
+      enabled: true
+      interval-ms: 5000
+
+    publication:
+      enabled: false
+      interval-ms: 500
+      workers: 1
+
+  waitlist:
+    maintenance:
+      enabled: true
+      interval-ms: 30000
+
+    allocation:
+      enabled: true
+      interval-ms: 5000
+
+    capacity-events:
+      enabled: false

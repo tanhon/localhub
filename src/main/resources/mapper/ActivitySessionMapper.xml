@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.activitysession.mapper.ActivitySessionMapper">
+
+    <update id="updateScheduledSession">
+        UPDATE activity_session
+        <set>
+            start_time = #{session.startTime},
+            end_time = #{session.endTime},
+            booking_start_time = #{session.bookingStartTime},
+            booking_end_time = #{session.bookingEndTime},
+            location_detail = #{session.locationDetail},
+            <if test="capacityChanged">
+                capacity = #{session.capacity},
+                remaining_capacity = #{session.remainingCapacity},
+            </if>
+            updated_at = #{session.updatedAt}
+        </set>
+        WHERE id = #{session.id}
+            AND activity_id = #{session.activityId}
+            AND status = 'SCHEDULED'
+    </update>
+
+</mapper>

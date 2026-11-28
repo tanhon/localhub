@@ -1,0 +1,22 @@
+spring:
+  config:
+    # 从项目工作目录读取私有配置，文件不存在时仍可使用环境变量
+    import: "optional:file:./application-secret.yml"
+  datasource:
+    url: jdbc:mysql://localhost:3306/localhub
+    username: ${LOCALHUB_DB_USERNAME:root}
+    password: ${LOCALHUB_DB_PASSWORD}
+    hikari:
+      # 本地 HTTP 请求和后台任务共用连接池
+      connection-timeout: 3000
+      validation-timeout: 1000
+      data-source-properties:
+        "[connectTimeout]": ${LOCALHUB_DB_CONNECT_TIMEOUT_MS:2000}
+        "[socketTimeout]": ${LOCALHUB_DB_SOCKET_TIMEOUT_MS:8000}
+
+localhub:
+  messaging:
+    rabbitmq:
+      enabled: true
+      allocation-consumer:
+        dead-letter-consumers-per-queue: 4

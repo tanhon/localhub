@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.waitlist.mapper.WaitlistEntryMapper">
+    <resultMap id="waitlistListRowMap" type="com.localhub.waitlist.mapper.model.WaitlistListRow">
+        <id column="id" property="id"/>
+        <result column="session_id" property="sessionId"/>
+        <result column="activity_id" property="activityId"/>
+        <result column="activity_title" property="activityTitle"/>
+        <result column="venue_name" property="venueName"/>
+        <result column="start_time" property="startTime"/>
+        <result column="end_time" property="endTime"/>
+        <result column="booking_end_time" property="bookingEndTime"/>
+        <result column="status" property="status"/>
+        <result column="joined_at" property="joinedAt"/>
+        <result column="processed_at" property="processedAt"/>
+        <result column="reservation_order_id" property="reservationOrderId"/>
+        <result column="failure_reason" property="failureReason"/>
+    </resultMap>
+
+    <!-- 总数和列表共用同一筛选条件，不能只在前端过滤用户 -->
+    <sql id="ownedWaitlistConditions">
+        WHERE w.user_id = #{userId}
+        <if test="query.status != null">
+            AND w.status = #{query.status}
+        </if>
+    </sql>
+
+    <select id="countForUser" resultType="long">
+        SELECT
+            COUNT(*)
+        FROM waitlist_entry w
+        <include refid="ownedWaitlistConditions"/>
+    </select>
+
+    <!-- LEFT JOIN与预约历史查询一致，不按活动发布状态隐藏历史记录 -->
+    <select id="selectPageForUser" resultMap="waitlistListRowMap">
+        SELECT
+            w.id,
+            w.session_id,
+            s.activity_id,
+            a.title AS activity_title,
+            v.name AS venue_name,
+            s.start_time,
+            s.end_time,
+            s.booking_end_time,
+            w.status,
+            w.joined_at,
+            w.processed_at,
+            w.reservation_order_id,
+            w.failure_reason
+        FROM waitlist_entry w
+        LEFT JOIN activity_session s
+            ON s.id = w.session_id
+        LEFT JOIN activity a
+            ON a.id = s.activity_id
+        LEFT JOIN venue v
+            ON v.id = a.venue_id
+        <include refid="ownedWaitlistConditions"/>
+        ORDER BY w.joined_at DESC, w.id DESC
+        LIMIT #{offset}, #{query.pageSize}
+    </select>
+</mapper>

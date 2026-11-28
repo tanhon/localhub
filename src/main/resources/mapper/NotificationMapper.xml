@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.localhub.notification.mapper.NotificationMapper">
+    <!-- 总数和列表复用筛选条件，避免两边查询规则不一致 -->
+    <sql id="ownedNotificationConditions">
+        WHERE user_id = #{userId}
+        <if test="query.isRead != null">
+            AND is_read = #{query.isRead}
+        </if>
+    </sql>
+
+    <!-- 查询符合条件的总数 -->
+    <select id="countForUser" resultType="long">
+        SELECT
+            COUNT(*)
+        FROM notification
+        <include refid="ownedNotificationConditions"/>
+    </select>
+
+    <!-- 查询当前页，只读取通知本身的信息 -->
+    <select id="selectPageForUser"
+            resultType="com.localhub.notification.domain.Notification">
+        SELECT
+            id,
+            type,
+            title,
+            content,
+            biz_type AS bizType,
+            biz_id AS bizId,
+            is_read AS isRead,
+            read_at AS readAt,
+            occurred_at AS occurredAt,
+            created_at AS createdAt
+        FROM notification
+        <include refid="ownedNotificationConditions"/>
+        ORDER BY occurred_at DESC, id DESC
+        LIMIT #{offset}, #{query.pageSize}
+    </select>
+
+    <!-- 直接统计数量，不需要先查询全部通知再计数 -->
+    <select id="countUnreadForUser" resultType="long">
+        SELECT
+            COUNT(*)
+        FROM notification
+        WHERE user_id = #{userId}
+            AND is_read = 0
+    </select>
+
+    <!-- 只改变本人的未读通知，同时写入已读时间，满足数据库约束 -->
+    <update id="markOwnedUnreadAsRead">
+        UPDATE notification
+        SET
+            is_read = 1,
+            read_at = #{now},
+            updated_at = #{now}
+        WHERE id = #{notificationId}
+            AND user_id = #{userId}
+            AND is_read = 0
+    </update>
+
+    <!-- 检查通知归属与当前状态，不直接返回给前端 -->
+    <select id="selectOwnedById" resultType="com.localhub.notification.domain.Notification">
+        SELECT
+            id,
+            is_read AS isRead,
+            read_at AS readAt
+        FROM notification
+        WHERE id = #{notificationId}
+            AND user_id = #{userId}
+    </select>
+</mapper>

@@ -1,0 +1,29 @@
+services:
+  rabbit1:
+    image: rabbitmq:4.4.0-management
+    hostname: hot-rmq-1
+    environment: &environment
+      RABBITMQ_ERLANG_COOKIE: localhub-hot-integration-only
+      RABBITMQ_DEFAULT_USER: hot_test
+      RABBITMQ_DEFAULT_PASS: localhub-hot-it-only
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"
+    ports: ["127.0.0.1:15552:5552", "127.0.0.1:15682:15672"]
+    volumes:
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbit1.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  rabbit2:
+    image: rabbitmq:4.4.0-management
+    hostname: hot-rmq-2
+    environment: *environment
+    ports: ["127.0.0.1:15553:5552"]
+    volumes:
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbit2.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  rabbit3:
+    image: rabbitmq:4.4.0-management
+    hostname: hot-rmq-3
+    environment: *environment
+    ports: ["127.0.0.1:15554:5552"]
+    volumes:
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbit3.conf:/etc/rabbitmq/rabbitmq.conf:ro

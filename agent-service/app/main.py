@@ -4,10 +4,15 @@ from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import Literal, TypedDict
 
+import aiosqlite
 import httpx
 from fastapi import FastAPI, Request, Response
 
+from app.api import auth, conversations
+from app.auth.session_store import SessionStore
+from app.clients.localhub import LocalHubClient
 from app.config import Settings
+from app.storage.conversations import ConversationStore
 
 # TypedDict 强约束，有且仅有这三个键
 class DependencyStatus(TypedDict):
@@ -45,18 +50,26 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config = settings if settings is not None else Settings()
+        config.agent_sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         # 启动时创建连接池，关闭服务时统一释放。trust_env=False 回环地址直连本机服务。
         async with httpx.AsyncClient(
             base_url=str(config.localhub_base_url),
             timeout=config.request_timeout_seconds,
             trust_env=False,
             transport=transport,
-        ) as client:
+        ) as client, aiosqlite.connect(config.agent_sqlite_path) as database:
+            store = ConversationStore(database)
+            await store.initialize()
             app.state.settings = config
             app.state.http_client = client
+            app.state.session_store = SessionStore()
+            app.state.localhub_client = LocalHubClient(client)
+            app.state.conversation_store = store
             yield
 
     app = FastAPI(lifespan=lifespan)
+    app.include_router(auth.router)
+    app.include_router(conversations.router)
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, str | dict[str, str | bool]]:

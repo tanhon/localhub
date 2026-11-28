@@ -9,13 +9,14 @@ from fastapi import FastAPI, Request, Response
 
 from app.config import Settings
 
-
+# TypedDict 强约束，有且仅有这三个键
 class DependencyStatus(TypedDict):
-    status: Literal["ok", "unreachable", "timeout", "http_error"]
+    status: Literal["ok", "unreachable", "timeout", "http_error"] # Literal 限制四选一
     status_code: int | None
     elapsed_ms: float
 
 
+# 发送GET请求，判断能否连接至当前URL
 async def probe(client: httpx.AsyncClient, url: str) -> DependencyStatus:
     start = perf_counter()
     status_code = None
@@ -44,7 +45,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config = settings if settings is not None else Settings()
-        # 启动时创建连接池，关闭服务时统一释放。回环地址直连本机服务。
+        # 启动时创建连接池，关闭服务时统一释放。trust_env=False 回环地址直连本机服务。
         async with httpx.AsyncClient(
             base_url=str(config.localhub_base_url),
             timeout=config.request_timeout_seconds,

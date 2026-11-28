@@ -1,6 +1,3 @@
-from app.learning_routes import router
-from app.main import create_app
+from app.main import app, create_app
 
-# 兼容原来的 main:app 调试入口，保留 FastAPI 学习示例。
-app = create_app()
-app.include_router(router)
+__all__ = ["app", "create_app"]

@@ -7,7 +7,7 @@
     <resultMap id="hotStateMap" type="com.localhub.hotreservation.domain.HotState">
         <constructor>
             <idArg column="session_id" javaType="_long"/>
-            <arg column="phase" javaType="string"/>
+            <arg column="phase" javaType="com.localhub.hotreservation.domain.HotSessionPhase"/>
             <arg column="generation" javaType="_long"/>
             <arg column="consumer_fence" javaType="_long"/>
             <arg column="processed_offset" javaType="_long"/>

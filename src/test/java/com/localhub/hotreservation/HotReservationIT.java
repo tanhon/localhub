@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.localhub.LocalHubApplication;
+import com.localhub.auth.jwt.JwtTokenIssuer;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.hotreservation.config.HotReservationProperties;
 import com.localhub.hotreservation.domain.*;
@@ -12,11 +13,13 @@ import com.localhub.hotreservation.dto.*;
 import com.localhub.hotreservation.mapper.HotReservationMapper;
 import com.localhub.hotreservation.messaging.RabbitHotCommandLog;
 import com.localhub.hotreservation.service.*;
-import com.localhub.hotreservation.service.impl.HotReservationCacheImpl;
+import com.localhub.hotreservation.service.impl.HotPublishQueueCacheImpl;
 import com.localhub.hotreservation.service.impl.HotReservationServiceImpl;
+import com.localhub.hotreservation.service.impl.HotSessionStateCacheImpl;
 import com.localhub.outbox.service.OutboxEventProcessingService;
 import com.localhub.reservation.dto.CreateReservationRequest;
 import com.localhub.reservation.service.ReservationService;
+import com.localhub.user.domain.SystemRole;
 import com.localhub.waitlist.service.WaitlistAllocationService;
 
 import org.junit.jupiter.api.*;
@@ -92,9 +95,13 @@ class HotReservationIT {
     @Autowired Clock clock;
     @Autowired Environment environment;
     @Autowired HotReservationProperties config;
-    @Autowired HotReservationLifecycle lifecycle;
+    @Autowired HotSessionLifecycleService lifecycle;
+    @Autowired HotSessionMaintenanceService maintenance;
+    @Autowired HotSessionDiagnosticsService diagnostics;
     @Autowired HotReservationService service;
-    @Autowired HotReservationCache cache;
+    @Autowired HotSessionStateCache stateCache;
+    @Autowired HotAdmissionCache admissionCache;
+    @Autowired HotPublishQueueCache publishQueue;
     @Autowired HotReservationMapper mapper;
     @MockitoSpyBean HotReservationProcessor processor;
     @MockitoSpyBean RabbitHotCommandLog firstLog;
@@ -102,6 +109,7 @@ class HotReservationIT {
     @Autowired ReservationService ordinary;
     @Autowired WaitlistAllocationService oldAllocator;
     @Autowired OutboxEventProcessingService notificationProcessor;
+    @Autowired JwtTokenIssuer jwtIssuer;
 
     @Test
     @Order(1)
@@ -110,7 +118,7 @@ class HotReservationIT {
         List<Long> users = users(110);
         // 真实 Cluster 上验证原子预占，不依赖后台消费速度。
         long now = clock.millis();
-        cache.initialize(id, 1, 100, 0, now - 10000, now + 60000, now + 120000, -1);
+        stateCache.initialize(id, 1, 100, 0, now - 10000, now + 60000, now + 120000, -1);
         List<HotCommand> admitted = Collections.synchronizedList(new ArrayList<>());
         try (var pool = Executors.newFixedThreadPool(32)) {
             List<Future<?>> work = new ArrayList<>();
@@ -120,7 +128,7 @@ class HotReservationIT {
                                 () -> {
                                     try {
                                         admitted.add(
-                                                cache.admit(
+                                                admissionCache.admit(
                                                         id,
                                                         user,
                                                         SEED_AUTH_VERSION,
@@ -133,7 +141,7 @@ class HotReservationIT {
         }
         assertEquals(100, admitted.size());
         assertEquals("100", field(id, "pendingCount"));
-        cache.initialize(id, 1, 100, 0, now - 10000, now + 60000, now + 120000, -1);
+        stateCache.initialize(id, 1, 100, 0, now - 10000, now + 60000, now + 120000, -1);
         assertEquals("100", field(id, "pendingCount"));
         HotCommand a = admitted.getFirst(), b = admitted.get(1);
         HotResult newer =
@@ -164,17 +172,17 @@ class HotReservationIT {
                         1L,
                         99,
                         0);
-        cache.settle(newer);
-        cache.settle(older);
-        cache.settle(older);
+        stateCache.settle(newer);
+        stateCache.settle(older);
+        stateCache.settle(older);
         assertEquals("98", field(id, "dbRemaining"));
         assertEquals("98", field(id, "pendingCount"));
-        assertEquals(HotReservationCache.AdmissionStatus.SETTLED, cache.admit(
+        assertEquals(HotAdmissionCache.AdmissionStatus.SETTLED, admissionCache.admit(
                 id, a.userId(), SEED_AUTH_VERSION, new HotCommandRequest(a.requestId(), a.type(), null), true, 1).status());
-        assertNull(cache.command(id, a.requestId()));
-        cache.markAccepted(a);
-        assertFalse(cache.accepted(id, a.requestId()));
-        cache.remove(id);
+        assertNull(admissionCache.command(id, a.requestId()));
+        publishQueue.markAccepted(a);
+        assertFalse(admissionCache.accepted(id, a.requestId()));
+        stateCache.remove(id);
     }
 
     @Test
@@ -224,7 +232,7 @@ class HotReservationIT {
         assertThrows(BusinessException.class, () -> service.submit(id, users.get(2), SEED_AUTH_VERSION, cancel));
         assertThrows(
                 BusinessException.class, () -> service.query(id, users.get(2), cancel.requestId()));
-        lifecycle.tick();
+        maintenance.tick();
         assertEquals("0", field(id, "pendingCount"));
         List<String> events =
                 jdbc.queryForList(
@@ -261,7 +269,7 @@ class HotReservationIT {
         assertEquals(SEED_AUTH_VERSION + 1, newVersion);
         assertEquals("UNKNOWN", service.submit(id, user, newVersion, request).status());
         awaitMaintenance(() -> {
-            lifecycle.tick();
+            maintenance.tick();
             return mapper.selectResult(id, request.requestId()) != null;
         }, 10000);
 
@@ -271,9 +279,9 @@ class HotReservationIT {
         assertNull(failed.businessId());
         assertEquals(0, count("SELECT COUNT(*) FROM reservation_order WHERE session_id=?", id));
         assertEquals(1, count("SELECT remaining_capacity FROM activity_session WHERE id=?", id));
-        lifecycle.tick();
-        assertTrue(cache.settle(failed));
-        assertTrue(cache.settle(failed));
+        maintenance.tick();
+        assertTrue(stateCache.settle(failed));
+        assertTrue(stateCache.settle(failed));
         assertEquals("0", field(id, "pendingCount"));
         assertEquals("1", field(id, "dbRemaining"));
 
@@ -352,12 +360,12 @@ class HotReservationIT {
         var request = request(HotCommand.Kind.RESERVE, null);
         service.submit(id, user, SEED_AUTH_VERSION, request);
         assertEquals("SUCCEEDED", awaitResult(id, request.requestId()).status());
-        cache.remove(id);
-        lifecycle.tick();
-        assertEquals("RECOVERY_DRAINING", mapper.selectState(id).phase());
+        stateCache.remove(id);
+        maintenance.tick();
+        assertEquals(HotSessionPhase.RECOVERY_DRAINING, mapper.selectState(id).phase());
         await(
                 () -> {
-                    lifecycle.tick();
+                    maintenance.tick();
                     return mapper.selectState(id).generation() == 2;
                 },
                 20000);
@@ -368,8 +376,8 @@ class HotReservationIT {
         lifecycle.pause(id);
         await(
                 () -> {
-                    lifecycle.tick();
-                    return mapper.selectState(id).phase().equals("PAUSED");
+                    maintenance.tick();
+                    return mapper.selectState(id).phase() == HotSessionPhase.PAUSED;
                 },
                 20000);
         assertFalse(
@@ -438,7 +446,7 @@ class HotReservationIT {
 
         try {
             assertEquals("UNKNOWN", service.submit(id, user, SEED_AUTH_VERSION, request).status());
-            var publishing = lifecycle.publishBacklog(id, requestId);
+            var publishing = diagnostics.publishBacklog(id, requestId);
             assertEquals(1L, publishing.pendingCount());
             assertEquals(requestId, publishing.oldestPendingRequestId());
             assertNotNull(publishing.oldestPendingAgeMs());
@@ -447,11 +455,11 @@ class HotReservationIT {
             confirm.set(true);
             assertEquals("UNKNOWN", service.submit(id, user, SEED_AUTH_VERSION, request).status());
             await(() -> {
-                lifecycle.tick();
-                var head = lifecycle.publishBacklog(id).stream().localHead();
+                maintenance.tick();
+                var head = diagnostics.publishBacklog(id).stream().localHead();
                 return head != null && requestId.equals(head.requestId()) && head.lastFailedAt() != null;
             }, 8000);
-            var processing = lifecycle.publishBacklog(id, requestId);
+            var processing = diagnostics.publishBacklog(id, requestId);
             assertEquals(0L, processing.pendingCount());
             assertTrue(processing.stream().offsetLag() > 0);
             assertNotNull(processing.stream().oldestObservedAgeMs());
@@ -463,15 +471,15 @@ class HotReservationIT {
         }
 
         assertEquals("SUCCEEDED", awaitResult(id, requestId).status());
-        var syncing = lifecycle.publishBacklog(id, requestId);
+        var syncing = diagnostics.publishBacklog(id, requestId);
         assertEquals(0L, syncing.stream().offsetLag());
         assertEquals(1L, syncing.redisSync().pendingCount());
         assertEquals(requestId, syncing.redisSync().oldestRequestId());
         assertNotNull(syncing.redisSync().oldestAgeMs());
         assertEquals("REDIS_SYNC_PENDING", syncing.request().stage());
 
-        lifecycle.tick();
-        var completed = lifecycle.publishBacklog(id, requestId);
+        maintenance.tick();
+        var completed = diagnostics.publishBacklog(id, requestId);
         assertEquals(0L, completed.redisSync().pendingCount());
         assertEquals("COMPLETED", completed.request().stage());
     }
@@ -498,9 +506,9 @@ class HotReservationIT {
             var original = executor.submit(() -> service.submit(id, user, SEED_AUTH_VERSION, request));
             try {
                 assertTrue(publishing.await(3, TimeUnit.SECONDS));
-                lifecycle.tick();
+                maintenance.tick();
                 assertEquals("UNKNOWN", service.submit(id, user, SEED_AUTH_VERSION, request).status());
-                var pending = lifecycle.publishBacklog(id);
+                var pending = diagnostics.publishBacklog(id);
                 assertEquals(1, calls.get());
                 assertEquals(1L, pending.pendingCount());
                 assertEquals(0L, pending.dueRetryCount());
@@ -534,20 +542,20 @@ class HotReservationIT {
                 }
                 return result;
             }).when(delayingMapper).selectResult(id, request.requestId());
-            var delayed = new HotReservationServiceImpl(config, cache, delayingMapper, firstLog);
+            HotReservationService delayed = new HotReservationServiceImpl(config, admissionCache, publishQueue, delayingMapper, firstLog);
             try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 var retry = executor.submit(() -> delayed.submit(id, user, SEED_AUTH_VERSION, request));
                 try {
                     assertTrue(staleRead.await(3, TimeUnit.SECONDS));
                     assertEquals("ACCEPTED", service.submit(id, user, SEED_AUTH_VERSION, request).status());
                     assertEquals("SUCCEEDED", awaitResult(id, request.requestId()).status());
-                    lifecycle.tick();
+                    maintenance.tick();
                     assertEquals("0", field(id, "pendingCount"));
                     if (switchGeneration) {
                         lifecycle.pause(id);
                         awaitMaintenance(() -> {
-                            lifecycle.tick();
-                            return "PAUSED".equals(mapper.selectState(id).phase());
+                            maintenance.tick();
+                            return mapper.selectState(id).phase() == HotSessionPhase.PAUSED;
                         }, 15000);
                         lifecycle.resume(id);
                         assertEquals(2, mapper.selectState(id).generation());
@@ -558,7 +566,7 @@ class HotReservationIT {
                 assertEquals("SUCCEEDED", retry.get(5, TimeUnit.SECONDS).status());
             }
             assertEquals("0", field(id, "pendingCount"));
-            assertEquals(0L, lifecycle.publishBacklog(id).pendingCount());
+            assertEquals(0L, diagnostics.publishBacklog(id).pendingCount());
             assertEquals(1, count("SELECT COUNT(*) FROM reservation_order WHERE session_id=?", id));
         }
     }
@@ -570,13 +578,13 @@ class HotReservationIT {
         lifecycle.warmup(id);
         List<Long> users = users(2);
         var request = request(HotCommand.Kind.RESERVE, null);
-        var admitted = cache.admit(id, users.getFirst(), SEED_AUTH_VERSION, request, true, 1).command();
+        var admitted = admissionCache.admit(id, users.getFirst(), SEED_AUTH_VERSION, request, true, 1).command();
         try (var stream = com.rabbitmq.stream.Environment.builder().host("127.0.0.1")
                 .port(15552).username("hot_test").password("localhub-hot-it-only").build();
              var producer = stream.producerBuilder().stream(SCHEMA + ".hot." + id).build()) {
             publishMalformed(producer, null);
             publishMalformed(producer, admitted);
-            cache.markAccepted(admitted);
+            publishQueue.markAccepted(admitted);
             var next = request(HotCommand.Kind.RESERVE, null);
             assertEquals("ACCEPTED", service.submit(id, users.get(1), SEED_AUTH_VERSION, next).status());
             var failed = awaitResult(id, request.requestId());
@@ -586,7 +594,7 @@ class HotReservationIT {
             assertTrue(failed.streamOffset() < succeeded.streamOffset());
             assertEquals("SUCCEEDED", succeeded.status());
             assertEquals(succeeded.streamOffset(), mapper.selectState(id).processedOffset());
-            lifecycle.tick();
+            maintenance.tick();
             assertEquals("0", field(id, "pendingCount"));
             assertEquals(1, count("SELECT COUNT(*) FROM reservation_order WHERE session_id=?", id));
         }
@@ -625,7 +633,7 @@ class HotReservationIT {
         jdbc.update("""
                 UPDATE activity_session SET booking_end_time=?, start_time=? WHERE id=?
                 """, now.minusMinutes(2), now.minusMinutes(1), id);
-        String stateKey = HotReservationCacheImpl.keys(id).getFirst();
+        String stateKey = HotSessionStateCacheImpl.stateKey(id);
         redis.opsForHash().put(stateKey, "bookingEnd", Long.toString(clock.millis() - 120000));
         redis.opsForHash().put(stateKey, "startTime", Long.toString(clock.millis() - 60000));
         var exit = request(HotCommand.Kind.LEAVE_WAITLIST, target);
@@ -641,18 +649,18 @@ class HotReservationIT {
     void maintenanceClaimsAreSharedByRedisInstancesAndPausedGenerationCannotClaim() throws Exception {
         long id = session(2);
         lifecycle.warmup(id);
-        var secondCache = new HotReservationCacheImpl(redis, JsonMapper.builder().build(), config);
+        HotSessionStateCache secondStateCache = new HotSessionStateCacheImpl(redis);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var first = executor.submit(() -> cache.claimMaintain(id, 1));
-            var second = executor.submit(() -> secondCache.claimMaintain(id, 1));
+            var first = executor.submit(() -> stateCache.claimMaintain(id, 1));
+            var second = executor.submit(() -> secondStateCache.claimMaintain(id, 1));
             var firstBucket = first.get(5, TimeUnit.SECONDS);
             var secondBucket = second.get(5, TimeUnit.SECONDS);
             assertTrue(firstBucket != null || secondBucket != null);
             if (firstBucket != null && secondBucket != null) assertNotEquals(firstBucket, secondBucket);
         }
-        assertNull(cache.claimMaintain(id, 2));
+        assertNull(stateCache.claimMaintain(id, 2));
         lifecycle.pause(id);
-        assertNull(secondCache.claimMaintain(id, 1));
+        assertNull(secondStateCache.claimMaintain(id, 1));
     }
 
     @Test
@@ -862,7 +870,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
             long started = System.nanoTime();
             try (var maintenance = Executors.newSingleThreadScheduledExecutor();
                  var callers = Executors.newFixedThreadPool(128)) {
-                maintenance.scheduleWithFixedDelay(lifecycle::tick, interval, interval, TimeUnit.MILLISECONDS);
+                maintenance.scheduleWithFixedDelay(this.maintenance::tick, interval, interval, TimeUnit.MILLISECONDS);
                 var submissions = new ArrayList<Callable<Void>>();
                 for (int n = 0; n < allUsers.size(); n++) {
                     long id = n % 2 == 0 ? first : second;
@@ -953,7 +961,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         var submitting = new AtomicBoolean(true);
         var publishingRecovered = new AtomicBoolean(false);
         var allowConsumption = new CountDownLatch(1);
-        String publishPendingKey = HotReservationCacheImpl.keys(id).get(3);
+        String publishPendingKey = HotPublishQueueCacheImpl.publishPendingKey(id);
 
         doAnswer(call -> {
             HotCommand command = call.getArgument(0);
@@ -993,18 +1001,18 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
             submitting.set(false);
             assertEquals(24, confirmedButHidden.get());
             lifecycle.pause(id);
-            assertEquals("DRAINING", mapper.selectState(id).phase());
+            assertEquals(HotSessionPhase.DRAINING, mapper.selectState(id).phase());
             long barrierAfter = mapper.selectState(id).barrierAfter();
             await(() -> clock.millis() >= barrierAfter, 10000);
-            lifecycle.tick();
-            assertEquals("DRAINING", mapper.selectState(id).phase());
-            assertEquals(128L, lifecycle.publishBacklog(id).pendingCount());
+            maintenance.tick();
+            assertEquals(HotSessionPhase.DRAINING, mapper.selectState(id).phase());
+            assertEquals(128L, diagnostics.publishBacklog(id).pendingCount());
             assertEquals(-1, pendingAtBarrier.get());
 
             recoveredAt = System.nanoTime();
             publishingRecovered.set(true);
             // 消费落后时，模拟恢复后的首轮补发与已写入日志的消息相遇。
-            lifecycle.tick();
+            maintenance.tick();
         } finally {
             allowConsumption.countDown();
         }
@@ -1013,7 +1021,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         var sinceSubmit = new HashMap<String, Long>();
         var sinceRecovery = new HashMap<String, Long>();
         awaitMaintenance(() -> {
-            lifecycle.tick();
+            maintenance.tick();
             for (var entry : applicants.entrySet()) {
                 String requestId = entry.getKey().requestId();
                 if (terminal.containsKey(requestId)) continue;
@@ -1024,7 +1032,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
                     sinceRecovery.put(requestId, elapsedMs(recoveredAt));
                 }
             }
-            return terminal.size() == applicants.size() && mapper.selectState(id).phase().equals("PAUSED");
+            return terminal.size() == applicants.size() && mapper.selectState(id).phase() == HotSessionPhase.PAUSED;
         }, 20000);
 
         long barrierOffset = received.entrySet().stream()
@@ -1090,10 +1098,10 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         lifecycle.pause(id);
         long barrierAfter = mapper.selectState(id).barrierAfter();
         await(() -> clock.millis() >= barrierAfter, 10000);
-        lifecycle.tick();
-        assertEquals("DRAINING", mapper.selectState(id).phase());
-        assertEquals(1L, lifecycle.publishBacklog(id).pendingCount());
-        assertNotNull(lifecycle.publishBacklog(id).oldestPendingAgeMs());
+        maintenance.tick();
+        assertEquals(HotSessionPhase.DRAINING, mapper.selectState(id).phase());
+        assertEquals(1L, diagnostics.publishBacklog(id).pendingCount());
+        assertNotNull(diagnostics.publishBacklog(id).oldestPendingAgeMs());
         assertThrows(BusinessException.class, () -> lifecycle.resume(id));
         // 模拟旧版本留下的 PAUSED，仍要保留待发布记录。
         mapper.updatePhase(id, "PAUSED");
@@ -1106,8 +1114,8 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         doCallRealMethod().when(firstLog).publish(argThat(command -> command != null
                 && command.sessionId() == id && command.requestId().equals(request.requestId())));
         awaitMaintenance(() -> {
-            lifecycle.tick();
-            return mapper.selectState(id).phase().equals("PAUSED");
+            maintenance.tick();
+            return mapper.selectState(id).phase() == HotSessionPhase.PAUSED;
         }, 15000);
         long recoveryToPausedMs = elapsedMs(recoveredAt);
         lifecycle.resume(id);
@@ -1116,7 +1124,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         assertEquals("申请未在发送时限内持久入队", after.reason());
         return Map.of("resumeRejectedWhilePending", true,
                 "recoveryToPausedMs", recoveryToPausedMs,
-                "cacheHasRequestAfterResume", cache.command(id, request.requestId()) != null,
+                "cacheHasRequestAfterResume", admissionCache.command(id, request.requestId()) != null,
                 "databaseHasResultAfterResume", mapper.selectResult(id, request.requestId()) != null,
                 "generationBefore", generationBefore, "generationAfter", mapper.selectState(id).generation(),
                 "statusBeforeResume", before.status(), "statusAfterResume", after.status(),
@@ -1149,17 +1157,17 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         }
         long admittedAt = System.nanoTime();
         priming.set(false);
-        await(() -> Objects.equals(105L, cache.pendingPublishStats(id, mapper.selectState(id).generation()).dueRetryCount()), 5000);
-        lifecycle.tick();
+        await(() -> Objects.equals(105L, publishQueue.pendingPublishStats(id, mapper.selectState(id).generation()).dueRetryCount()), 5000);
+        maintenance.tick();
         assertEquals(1, attempts.size(), "首条耗尽预算时，本轮不能开始第二次补发");
         String first = attempts.keySet().iterator().next();
-        lifecycle.tick();
+        maintenance.tick();
         assertEquals(1, attempts.get(first), "下一轮应跳过仍在退避的申请");
         awaitMaintenance(() -> {
-            lifecycle.tick();
+            maintenance.tick();
             return tail.stream().allMatch(requestId -> mapper.selectResult(id, requestId) != null);
         }, 15000);
-        assertEquals(100L, lifecycle.publishBacklog(id).pendingCount());
+        assertEquals(100L, diagnostics.publishBacklog(id).pendingCount());
         assertTrue(attempts.keySet().containsAll(head));
         return Map.of("persistentlyUnconfirmedHead", head.size(), "tailReachedTerminal", tail.size(),
                 "firstTickAttempts", 1, "tailLastResultMsAfterPriming", elapsedMs(admittedAt));
@@ -1170,35 +1178,35 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         lifecycle.warmup(id);
         long generation = mapper.selectState(id).generation();
         for (long user : users(2))
-            cache.admit(id, user, SEED_AUTH_VERSION, request(HotCommand.Kind.RESERVE, null), true, generation);
-        await(() -> Objects.equals(2L, cache.pendingPublishStats(id, generation).dueRetryCount()), 8000);
-        var secondCache = new HotReservationCacheImpl(redis, JsonMapper.builder().build(), config);
+            admissionCache.admit(id, user, SEED_AUTH_VERSION, request(HotCommand.Kind.RESERVE, null), true, generation);
+        await(() -> Objects.equals(2L, publishQueue.pendingPublishStats(id, generation).dueRetryCount()), 8000);
+        HotPublishQueueCache secondPublishQueue = new HotPublishQueueCacheImpl(redis, JsonMapper.builder().build(), config);
         try (var callers = Executors.newFixedThreadPool(2)) {
-            var firstClaim = callers.submit(() -> cache.claimDuePublish(id, generation));
-            var secondClaim = callers.submit(() -> secondCache.claimDuePublish(id, generation));
+            var firstClaim = callers.submit(() -> publishQueue.claimDuePublish(id, generation));
+            var secondClaim = callers.submit(() -> secondPublishQueue.claimDuePublish(id, generation));
             var first = firstClaim.get(5, TimeUnit.SECONDS);
             var second = secondClaim.get(5, TimeUnit.SECONDS);
             assertNotEquals(first.command().requestId(), second.command().requestId());
-            assertNull(cache.claimDuePublish(id, generation));
-            assertEquals(2L, cache.pendingPublishCount(id, generation));
-            String pendingKey = HotReservationCacheImpl.keys(id).get(3);
+            assertNull(publishQueue.claimDuePublish(id, generation));
+            assertEquals(2L, publishQueue.pendingPublishCount(id, generation));
+            String pendingKey = HotPublishQueueCacheImpl.publishPendingKey(id);
             Double lease = redis.opsForZSet().score(pendingKey, first.command().requestId());
-            cache.deferInitialPublish(first.command());
+            publishQueue.deferInitialPublish(first.command());
             assertEquals(lease, redis.opsForZSet().score(pendingKey, first.command().requestId()));
-            cache.markAccepted(second.command());
-            cache.deferInitialPublish(second.command());
-            cache.deferFailedPublish(second);
-            assertEquals(1L, cache.pendingPublishCount(id, generation));
+            publishQueue.markAccepted(second.command());
+            publishQueue.deferInitialPublish(second.command());
+            publishQueue.deferFailedPublish(second);
+            assertEquals(1L, publishQueue.pendingPublishCount(id, generation));
 
-            cache.deferFailedPublish(first);
-            var next = new AtomicReference<HotReservationCache.PublishRetry>();
+            publishQueue.deferFailedPublish(first);
+            var next = new AtomicReference<HotPublishQueueCache.PublishRetry>();
             await(() -> {
-                next.set(cache.claimDuePublish(id, generation));
+                next.set(publishQueue.claimDuePublish(id, generation));
                 return next.get() != null;
             }, 2000);
             assertEquals(first.attempt() + 1, next.get().attempt());
             Double score = redis.opsForZSet().score(pendingKey, first.command().requestId());
-            cache.deferFailedPublish(first);
+            publishQueue.deferFailedPublish(first);
             assertEquals(score, redis.opsForZSet().score(pendingKey, first.command().requestId()));
         }
         return 2;
@@ -1227,11 +1235,11 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
     void runtimeRemoval_shouldDrainAcceptedCommandsAndAllowReaddingWithNextGeneration() throws Exception {
         long id = session(4);
         List<Long> users = users(4);
-        assertEquals("PENDING", lifecycle.addHotspot(id).phase());
+        assertEquals(HotSessionPhase.PENDING, lifecycle.addHotspot(id).phase());
         assertTrue(lifecycle.hotspotSessionIds().contains(id));
         ordinary.createReservation(users.get(0), new CreateReservationRequest(id), "0");
         lifecycle.warmup(id);
-        assertEquals("READY", mapper.selectState(id).phase());
+        assertEquals(HotSessionPhase.READY, mapper.selectState(id).phase());
 
         HotCommandRequest booked = request(HotCommand.Kind.RESERVE, null);
         AtomicBoolean blocked = new AtomicBoolean(true);
@@ -1245,7 +1253,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         try {
             assertEquals("ACCEPTED", service.submit(id, users.get(1), SEED_AUTH_VERSION, booked).status());
             assertNull(mapper.selectResult(id, booked.requestId()));
-            assertEquals("REMOVAL_DRAINING", lifecycle.removeHotspot(id).phase());
+            assertEquals(HotSessionPhase.REMOVAL_DRAINING, lifecycle.removeHotspot(id).phase());
             assertFalse(lifecycle.hotspotSessionIds().contains(id));
             assertThrows(BusinessException.class,
                     () -> service.submit(id, users.get(2), SEED_AUTH_VERSION, request(HotCommand.Kind.RESERVE, null)));
@@ -1255,17 +1263,17 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
             blocked.set(false);
         }
         await(() -> {
-            lifecycle.tick();
-            return mapper.selectState(id).phase().equals("DISABLED");
+            maintenance.tick();
+            return mapper.selectState(id).phase() == HotSessionPhase.DISABLED;
         }, 15000);
         assertEquals("SUCCEEDED", service.query(id, users.get(1), booked.requestId()).status());
         assertEquals(0, count("SELECT COUNT(*) FROM hot_command_result WHERE session_id=? AND NOT redis_synced", id));
         assertFalse(firstLog.attachedSessionIds().contains(id));
         lifecycle.warmup(id); // 模拟另一实例拿到移除前的名单。
-        assertEquals("DISABLED", mapper.selectState(id).phase());
+        assertEquals(HotSessionPhase.DISABLED, mapper.selectState(id).phase());
         ordinary.createReservation(users.get(2), new CreateReservationRequest(id), "0");
 
-        assertEquals("PENDING", lifecycle.addHotspot(id).phase());
+        assertEquals(HotSessionPhase.PENDING, lifecycle.addHotspot(id).phase());
         lifecycle.warmup(id);
         assertEquals(2, mapper.selectState(id).generation());
         assertEquals("1", field(id, "dbRemaining"));
@@ -1319,7 +1327,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         assertEquals(200, metadata.statusCode());
         var info = JsonMapper.builder().build().readTree(metadata.body());
         assertEquals(3, info.get("members").size());
-        String leader = info.get("leader").asText();
+        String leader = info.get("leader").asString();
         assertTrue(leader.matches("rabbit@hot-rmq-[123]"));
         int node = Character.digit(leader.charAt(leader.length() - 1), 10);
         String container = "localhub-hot-it-rabbit" + node + "-1";
@@ -1365,7 +1373,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
     @Order(9)
     void twoApplicationInstances_shouldTakeOverConsumerWithoutDuplicateOrders() throws Exception {
         long id = session(3);
-        awaitAttachment(lifecycle, firstLog, id);
+        awaitAttachment(lifecycle, maintenance, firstLog, id);
         try (ConfigurableApplicationContext second =
                 new SpringApplicationBuilder(LocalHubApplication.class)
                         .profiles("local")
@@ -1393,13 +1401,14 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
                                 "--localhub.outbox.publication.enabled=false",
                                 "--localhub.messaging.rabbitmq.enabled=false")) {
             var b = second.getBean(HotReservationService.class);
-            var secondLifecycle = second.getBean(HotReservationLifecycle.class);
+            var secondLifecycle = second.getBean(HotSessionLifecycleService.class);
+            var secondMaintenance = second.getBean(HotSessionMaintenanceService.class);
             var secondLog = second.getBean(RabbitHotCommandLog.class);
-            awaitAttachment(secondLifecycle, secondLog, id);
+            awaitAttachment(secondLifecycle, secondMaintenance, secondLog, id);
 
             long retired = session(1);
-            awaitAttachment(lifecycle, firstLog, retired);
-            awaitAttachment(secondLifecycle, secondLog, retired);
+            awaitAttachment(lifecycle, maintenance, firstLog, retired);
+            awaitAttachment(secondLifecycle, secondMaintenance, secondLog, retired);
             assertTrue(firstLog.attachedSessionIds().contains(retired));
             assertTrue(secondLog.attachedSessionIds().contains(retired));
             long user = users(1).getFirst();
@@ -1410,11 +1419,11 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
                     """, java.util.stream.IntStream.range(0, 260)
                     .mapToObj(offset -> new Object[]{retired, UUID.randomUUID().toString(), user, offset}).toList());
             mapper.updatePhase(retired, "RETIRING");
-            lifecycle.tick();
-            assertEquals("RETIRED", mapper.selectState(retired).phase());
+            maintenance.tick();
+            assertEquals(HotSessionPhase.RETIRED, mapper.selectState(retired).phase());
             assertEquals(0, count("SELECT COUNT(*) FROM hot_command_result WHERE session_id=? AND NOT redis_synced", retired));
             assertFalse(firstLog.attachedSessionIds().contains(retired));
-            secondLifecycle.tick();
+            secondMaintenance.tick();
             assertFalse(secondLog.attachedSessionIds().contains(retired));
 
             List<Long> users = users(2);
@@ -1433,16 +1442,207 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
         }
     }
 
-    private void awaitAttachment(HotReservationLifecycle running, RabbitHotCommandLog log, long id) throws Exception {
+    private void awaitAttachment(HotSessionLifecycleService running, HotSessionMaintenanceService runningMaintenance,
+                                 RabbitHotCommandLog log, long id) throws Exception {
         await(() -> {
             try {
                 running.warmup(id);
-                return log.attachedSessionIds().contains(id) && "READY".equals(mapper.selectState(id).phase());
+                return log.attachedSessionIds().contains(id) && mapper.selectState(id).phase() == HotSessionPhase.READY;
             } catch (com.rabbitmq.stream.StreamException unavailable) {
                 // 等上一个故障注入用例重启的节点完成 Stream 协议恢复。
                 return false;
             }
         }, 15000, 250);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "localhub.hot.failover.acceptance", matches = "true")
+    void staleRedisReplica_shouldDrainAndRebuildFromMysql() throws Exception {
+        long id = session(3);
+        var applicants = users(4);
+        assertEquals(4, applicants.size());
+        lifecycle.warmup(id);
+        var before = mapper.selectState(id);
+        String stateKey = HotSessionStateCacheImpl.stateKey(id);
+        String requestsKey = stateKey.replace(":state", ":requests");
+        String readyKey = "localhub:auth:{auth-revocation}:ready";
+        redis.opsForValue().set(readyKey, "1");
+
+        int slot = Integer.parseInt(redisCli(7401, "CLUSTER", "KEYSLOT", Long.toString(id)));
+        var nodes = redisCli(7401, "CLUSTER", "NODES").lines().map(line -> line.split(" ")).toList();
+        assertEquals(6, nodes.size());
+        var primary = nodes.stream().filter(row -> row[2].contains("master")
+                && Arrays.stream(row).skip(8).anyMatch(range -> ownsSlot(range, slot))).findFirst().orElseThrow();
+        var replica = nodes.stream().filter(row -> row[2].contains("slave") && row[3].equals(primary[0]))
+                .findFirst().orElseThrow();
+        int oldPort = isolatedRedisPort(primary[1]);
+        int newPort = isolatedRedisPort(replica[1]);
+        for (int port : List.of(oldPort, newPort)) {
+            String dir = redisCli(port, "CONFIG", "GET", "dir").lines().reduce((a, b) -> b).orElseThrow();
+            assertEquals(Path.of(Objects.requireNonNull(System.getProperty("localhub.hot.failover.redis-dir")))
+                    .resolve("node-" + port).toRealPath(),
+                    Path.of(dir.replaceFirst("^/cygdrive/([a-zA-Z])/", "$1:/")).toRealPath());
+        }
+        assertTrue(redisCli(newPort, "CONFIG", "GET", "cluster-replica-no-failover").endsWith("no"));
+        await(() -> redisCli(oldPort, "WAIT", "1", "100").equals("1")
+                && redisCli(newPort, "INFO", "replication").contains("master_link_status:up"), 10000);
+        String replicaClients = redisCli(oldPort, "CLIENT", "LIST", "TYPE", "REPLICA");
+        assertEquals(1, replicaClients.lines().count());
+        String clientId = replicaClients.split(" ")[0].substring("id=".length());
+        assertEquals("OK", redisCli(newPort, "CONFIG", "SET", "masterauth", "isolated-failover-fixture"));
+        assertEquals("1", redisCli(oldPort, "CLIENT", "KILL", "ID", clientId));
+        await(() -> redisCli(newPort, "INFO", "replication").contains("master_link_status:down"), 3000);
+
+        var a = request(HotCommand.Kind.RESERVE, null);
+        var b = request(HotCommand.Kind.RESERVE, null);
+        var c = request(HotCommand.Kind.RESERVE, null);
+        var overCapacity = request(HotCommand.Kind.RESERVE, null);
+        String remainingSql = "SELECT remaining_capacity FROM activity_session WHERE id=?";
+        String ordersSql = "SELECT COUNT(*) FROM reservation_order WHERE session_id=? AND status='CONFIRMED'";
+        String syncedSql = "SELECT COUNT(*) FROM hot_command_result WHERE session_id=? AND redis_synced";
+        assertEquals("ACCEPTED", service.submit(id, applicants.get(0), SEED_AUTH_VERSION, a).status());
+        var resultA = awaitResult(id, a.requestId());
+        assertEquals("SUCCEEDED", resultA.status());
+        await(() -> {
+            maintenance.tick();
+            return count(syncedSql, id) == 1;
+        }, 5000);
+        assertEquals("SETTLED", redis.opsForHash().get(requestsKey, "cmd:" + a.requestId()));
+        assertEquals(2, count(remainingSql, id));
+
+        var holdB = new AtomicBoolean(true);
+        var reachedB = new CountDownLatch(1);
+        doAnswer(call -> {
+            HotCommand command = call.getArgument(0);
+            if (command.requestId().equals(b.requestId()) && holdB.get()) {
+                reachedB.countDown();
+                throw new TransientDataAccessResourceException("验收暂缓消费 B");
+            }
+            return call.callRealMethod();
+        }).when(processor).process(any(), anyLong(), anyLong(), anyLong());
+        doAnswer(call -> {
+            if (holdB.get()) return false;
+            return call.callRealMethod();
+        }).when(firstLog).publish(argThat(command -> command != null && command.requestId().equals(c.requestId())));
+        try {
+            assertEquals("ACCEPTED", service.submit(id, applicants.get(1), SEED_AUTH_VERSION, b).status());
+            assertTrue(reachedB.await(5, TimeUnit.SECONDS));
+            assertNull(mapper.selectResult(id, b.requestId()));
+            assertEquals("UNKNOWN", service.submit(id, applicants.get(2), SEED_AUTH_VERSION, c).status());
+            assertEquals("2", field(id, "pendingCount"));
+            // 此处起夹具停止提交该场次的新命令，只推进查询、维护和旧代消费。
+            var netstat = new ProcessBuilder("netstat", "-ano", "-p", "tcp").start();
+            long pid = new String(netstat.getInputStream().readAllBytes(), StandardCharsets.UTF_8).lines()
+                    .map(line -> line.strip().split("\\s+"))
+                    .filter(row -> row.length == 5 && row[1].equals("127.0.0.1:" + oldPort)
+                            && row[2].equals("0.0.0.0:0"))
+                    .mapToLong(row -> Long.parseLong(row[4])).findFirst().orElseThrow();
+            assertEquals(0, netstat.waitFor());
+            var process = ProcessHandle.of(pid).orElseThrow();
+            assertTrue(process.info().command().orElseThrow().toLowerCase(Locale.ROOT).endsWith("redis-server.exe"));
+            long t0 = System.nanoTime();
+            assertTrue(process.destroyForcibly());
+            await(() -> redisCli(newPort, "ROLE").startsWith("master")
+                    && redisCli(newPort, "CLUSTER", "INFO").contains("cluster_state:ok"), 30000, 75);
+            long slots = System.nanoTime();
+            await(() -> {
+                try {
+                    return "READY".equals(field(id, "phase"));
+                } catch (org.springframework.dao.DataAccessException unavailable) {
+                    return false;
+                }
+            }, 45000, 75);
+            long lettuce = System.nanoTime();
+
+            assertTrue(stateCache.healthy(id), "五键存在且仍为 READY");
+            assertEquals("3", field(id, "dbRemaining"));
+            assertEquals(Long.toString(before.processedOffset()), field(id, "balanceSnapshotOffset"));
+            assertNull(redis.opsForHash().get(requestsKey, "cmd:" + a.requestId()));
+            assertEquals(2, count(remainingSql, id));
+            assertEquals(1, count(syncedSql, id));
+            maintenance.tick();
+            assertEquals(HotSessionPhase.READY, mapper.selectState(id).phase());
+
+            long admin = jdbc.queryForObject("SELECT id FROM app_user WHERE system_role='ADMIN' LIMIT 1", Long.class);
+            String token = jwtIssuer.issueAccessToken(admin, SystemRole.ADMIN, SEED_AUTH_VERSION).getTokenValue();
+            assertEquals("DRAINING", adminHotAction(id, "pause", token).get("phase").asString());
+            holdB.set(false);
+            await(() -> {
+                maintenance.tick();
+                return mapper.selectState(id).phase() == HotSessionPhase.PAUSED;
+            }, 15000);
+            var paused = mapper.selectState(id);
+            long drained = System.nanoTime();
+            var resultB = mapper.selectResult(id, b.requestId());
+            assertEquals("SUCCEEDED", resultB.status());
+            assertTrue(paused.processedOffset() > resultB.streamOffset());
+            assertEquals(resultA.businessId(), service.submit(id, applicants.get(0), SEED_AUTH_VERSION, a).businessId());
+            assertEquals(1, count(remainingSql, id));
+            assertEquals(2, count(ordersSql, id));
+            assertEquals("UNKNOWN", service.query(id, applicants.get(2), c.requestId()).status());
+            assertNull(mapper.selectResult(id, c.requestId()));
+
+            assertEquals("READY", adminHotAction(id, "resume", token).get("phase").asString());
+            assertEquals(before.generation() + 1, mapper.selectState(id).generation());
+            assertEquals("1", field(id, "dbRemaining"));
+            assertEquals(Long.toString(paused.processedOffset()), field(id, "balanceSnapshotOffset"));
+            assertEquals("ACCEPTED", service.submit(id, applicants.get(2), SEED_AUTH_VERSION, c).status());
+            assertEquals("SUCCEEDED", awaitResult(id, c.requestId()).status());
+            maintenance.tick();
+            var full = assertThrows(BusinessException.class,
+                    () -> service.submit(id, applicants.get(3), SEED_AUTH_VERSION, overCapacity));
+            assertTrue(full.getMessage().contains("FULL"));
+            assertEquals(0, count(remainingSql, id));
+            assertEquals(3, count(ordersSql, id));
+            assertEquals(3, count("SELECT COUNT(*) FROM hot_command_result WHERE session_id=?", id));
+            System.out.printf("HOT_FAILOVER slot=%d old=%d new=%d g=%d slotsMs=%d lettuceMs=%d "
+                            + "pausedMs=%d completeMs=%d aOffset=%d bOffset=%d barrierOffset=%d orders=3 remaining=0%n",
+                    slot, oldPort, newPort, before.generation(), TimeUnit.NANOSECONDS.toMillis(slots - t0),
+                    TimeUnit.NANOSECONDS.toMillis(lettuce - t0), TimeUnit.NANOSECONDS.toMillis(drained - t0),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0), resultA.streamOffset(),
+                    resultB.streamOffset(), paused.processedOffset());
+        } finally {
+            holdB.set(false);
+        }
+    }
+
+    private boolean ownsSlot(String range, int slot) {
+        if (!range.matches("[0-9]+(-[0-9]+)?")) return false;
+        String[] bounds = range.split("-");
+        return slot >= Integer.parseInt(bounds[0]) && slot <= Integer.parseInt(bounds[bounds.length - 1]);
+    }
+
+    private int isolatedRedisPort(String nodeAddress) {
+        assertTrue(nodeAddress.startsWith("127.0.0.1:"));
+        int port = Integer.parseInt(nodeAddress.split("[:@]")[1]);
+        assertTrue(port >= 7401 && port <= 7406);
+        return port;
+    }
+
+    private String redisCli(int port, String... arguments) {
+        var command = new ArrayList<>(List.of("redis-cli.exe", "-p", Integer.toString(port), "--raw"));
+        command.addAll(List.of(arguments));
+        try {
+            var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+            assertEquals(0, process.waitFor(), output);
+            return output;
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
+    }
+
+    private tools.jackson.databind.JsonNode adminHotAction(long id, String action, String token) throws Exception {
+        var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(
+                        "http://127.0.0.1:" + environment.getRequiredProperty("local.server.port")
+                                + "/api/admin/hot-sessions/" + id + "/" + action))
+                .header("Authorization", "Bearer " + token)
+                .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), response.body());
+        return JsonMapper.builder().build().readTree(response.body()).get("data");
     }
 
     private RabbitHotCommandLog environmentBeanLog() {
@@ -1455,7 +1655,7 @@ WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='activity_session'
 
     private String field(long id, String name) {
         return Objects.toString(
-                redis.opsForHash().get(HotReservationCacheImpl.keys(id).getFirst(), name));
+                redis.opsForHash().get(HotSessionStateCacheImpl.stateKey(id), name));
     }
 
     private int count(String sql, long id) {

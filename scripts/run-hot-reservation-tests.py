@@ -1,6 +1,6 @@
 """在独立种子副本、Redis Cluster 和三节点 RabbitMQ 中验证热点写侧，结束后清理本次资源。
 
-需要 Python/PyYAML、Java 21、Maven、MySQL CLI、Windows Redis CLI、PowerShell 7 和 Docker。
+需要 Python/PyYAML、Java 21、Maven、MySQL CLI、Windows Redis CLI、PowerShell 和 Docker。
 私有数据库连接从 application-secret.yml 或环境读取，不打印密码。不会切换正式热点模式。
 """
 from pathlib import Path
@@ -85,13 +85,20 @@ def main():
             run([*mysql, schema], stdin=stream, env=env)
         compose_started = True
         start_cluster(compose)
-        run(["pwsh", "-NoProfile", "-File", "scripts/start-local-redis-cluster.ps1", "-FirstPort", "7401", "-DataDirectory", data])
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        if not powershell:
+            raise SystemExit("未找到 PowerShell（pwsh 或 powershell）。")
+        run([powershell, "-NoProfile", "-File", "scripts/start-local-redis-cluster.ps1", "-FirstPort", "7401", "-DataDirectory", data])
         redis_started = True
         # 本机 Windows AF_UNIX 临时路径兼容设置，只作用于测试 JVM。
         env["JAVA_TOOL_OPTIONS"] = env.get("JAVA_TOOL_OPTIONS", "") + " -Djdk.net.unixdomain.tmpdir=" + (ROOT / "target").as_posix()
         mvn = shutil.which("mvn")
         log_name = "hot-reservation-verification.log"
-        test_args = ["-Dtest=HotReservationIT,HotReservationServiceImplTest,HotReservationControllerTest,PublicActivityDetailCacheIT"]
+        test_args = [
+            "-Dtest=HotReservationIT,HotReservationControllerTest,HotReservationServiceImplTest,"
+            "HotSessionMaintenanceServiceImplTest,HotReservationProcessorImplTest,"
+            "HotStreamConsumerLoopTest,HotSessionPhaseTest,HotRedisCacheTest,PublicActivityDetailCacheIT"
+        ]
         if args.benchmark:
             log_name = f"hot-benchmark-{args.benchmark}.log"
             test_args = ["-Dtest=HotReservationIT#measureHotReservationLoad",

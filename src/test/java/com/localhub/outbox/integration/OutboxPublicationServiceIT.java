@@ -276,6 +276,38 @@ class OutboxPublicationServiceIT {
         }
     }
 
+    @Test
+    void consumptionBeforeConfirmationStopsFailureAndExpiredClaimRecovery() {
+        var event = ready(NOW, 4L);
+        var claim = claim(event);
+        assertEquals(1, events.markDone(event.getId(), NOW));
+        assertFalse(publication.recordPublishFailure(claim, new IllegalStateException("测试发送失败")));
+        assertFalse(publication.recordInvalidPayload(claim));
+        expireClaim(event.getId());
+
+        assertTrue(publication.claimForPublish(event.getId(), TYPE, LEASE_SECONDS).isEmpty());
+        assertEquals(OutboxPublishStatus.PUBLISHING, events.selectById(event.getId()).getPublishStatus());
+        assertTrue(publication.confirmPublished(claim));
+    }
+
+    @Test
+    void invalidPayloadTerminatesOnlyTheCurrentPublishAttempt() {
+        var event = ready(NOW);
+        var old = claim(event);
+        expireClaim(event.getId());
+        var current = claim(event);
+        assertFalse(publication.recordInvalidPayload(old));
+        assertTrue(publication.recordInvalidPayload(current));
+
+        var stored = events.selectById(event.getId());
+        assertEquals(OutboxEventStatus.PENDING, stored.getStatus());
+        assertEquals(OutboxPublishStatus.DEAD, stored.getPublishStatus());
+        assertEquals(2L, stored.getPublishAttemptCount());
+        assertEquals("InvalidWaitlistCapacityPayload", stored.getPublishLastError());
+        assertNull(stored.getNextPublishAt());
+        assertNull(stored.getPublishLeaseUntil());
+    }
+
     private OutboxEvent readInAnotherTransaction(String id) {
         return transaction().execute(status -> events.selectById(id));
     }
@@ -309,8 +341,7 @@ class OutboxPublicationServiceIT {
         event.setEventType(TYPE);
         event.setDedupKey("PUBLICATION_SERVICE_IT:" + event.getId());
         event.setPayload("{\"sessionId\":100}");
-        // 只测试发布进度，避免被其他本地实例的旧通知Job扫描
-        event.setStatus(OutboxEventStatus.DONE);
+        event.setStatus(OutboxEventStatus.PENDING);
         event.setRetryCount(0);
         event.setNextRetryAt(NOW);
         event.setCreatedAt(NOW.minusDays(1));

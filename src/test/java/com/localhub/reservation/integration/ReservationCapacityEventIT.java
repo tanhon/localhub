@@ -9,8 +9,10 @@ import com.localhub.outbox.domain.OutboxEvent;
 import com.localhub.outbox.domain.OutboxEventStatus;
 import com.localhub.outbox.domain.OutboxEventType;
 import com.localhub.outbox.domain.OutboxPublishStatus;
+import com.localhub.outbox.dto.RetryOutboxEventRequest;
 import com.localhub.outbox.job.OutboxPublicationJob;
 import com.localhub.outbox.mapper.OutboxEventMapper;
+import com.localhub.outbox.mapper.OutboxTaskStatusMapper;
 import com.localhub.outbox.payload.WaitlistCapacityAvailablePayload;
 import com.localhub.outbox.service.OutboxEventProcessingService;
 import com.localhub.outbox.service.OutboxEventService;
@@ -38,7 +40,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.scheduling.TaskScheduler;
@@ -65,6 +69,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -75,6 +80,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -108,6 +114,7 @@ class ReservationCapacityEventIT {
     @Autowired private RabbitListenerEndpointRegistry listeners;
     @Autowired private OutboxPublicationJob publicationJob;
     @Autowired private OutboxEventProcessingService notificationProcessor;
+    @Autowired private OutboxTaskStatusMapper taskStatus;
     @Autowired private WaitlistAllocationRouting routing;
     @Autowired private JsonMapper json;
     @Autowired private TaskScheduler scheduler;
@@ -176,14 +183,7 @@ class ReservationCapacityEventIT {
         assertEquals(1, eventCount(capacityKey()));
         assertEquals(1, remainingCapacity());
 
-        // 只限制本轮的扫描范围和投递目标；领取、发送确认和回写均走正式代码
-        doReturn(List.of(eventId)).when(events).selectPublishCandidateIds(eq(TYPE), any(), anyInt());
-        doAnswer(invocation -> {
-            rabbit.send(EXCHANGE, "allocation", invocation.getArgument(2), invocation.getArgument(3));
-            return null;
-        }).when(rabbit).send(eq(RabbitMqTopologyConfiguration.EVENTS_EXCHANGE),
-                eq(routing.routingKeyForSession(sessionId)), any(Message.class), any(CorrelationData.class));
-        publicationJob.run();
+        publishToTestQueue(eventId);
         assertEquals(OutboxPublishStatus.CONFIRMED, events.selectById(eventId).getPublishStatus());
         assertEquals(1, admin.getQueueInfo(QUEUE).getMessageCount());
 
@@ -212,6 +212,146 @@ class ReservationCapacityEventIT {
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM notification WHERE dedup_key=? AND user_id=?",
                 Integer.class, notificationKey(), waitingUserId));
+    }
+
+    @Test
+    void administratorRecoversBrokerDeadLetterOnceEvenWithLateDelivery() throws Exception {
+        addWaitingUser();
+        cancel().andExpect(status().isOk());
+        String eventId = eventId(capacityKey());
+        jdbc.update("UPDATE app_user SET system_role='ADMIN' WHERE id=?", ownerId);
+        long authVersion = jdbc.queryForObject("SELECT auth_version FROM app_user WHERE id=?", Long.class, ownerId);
+        String bearer = "Bearer " + tokens.issueAccessToken(ownerId, SystemRole.ADMIN, authVersion).getTokenValue();
+        var publishRequest = new RetryOutboxEventRequest(UUID.randomUUID(), "已排查");
+        var recoverRequest = new RetryOutboxEventRequest(UUID.randomUUID(), publishRequest.reason());
+        long pendingBefore = confirmedPendingCount();
+
+        var main = assertInstanceOf(DirectMessageListenerContainer.class,
+                listeners.getListenerContainer("waitlistAllocationListener"));
+        var archiver = assertInstanceOf(DirectMessageListenerContainer.class,
+                listeners.getListenerContainer("waitlistAllocationDeadLetterListener"));
+        String dlx = QUEUE + ".dlx";
+        String dlq = QUEUE + ".dlq";
+        var allocationTarget = AopTestUtils.<WaitlistAllocationService>getUltimateTargetObject(allocation);
+        declaredTestTopology = true;
+        try {
+            admin.declareExchange(new DirectExchange(EXCHANGE));
+            admin.declareExchange(new DirectExchange(dlx));
+            admin.declareQueue(QueueBuilder.durable(dlq).quorum().build());
+            admin.declareBinding(new Binding(dlq, Binding.DestinationType.QUEUE, dlx, "failed", null));
+            admin.declareQueue(QueueBuilder.durable(QUEUE).quorum()
+                    .deadLetterExchange(dlx).deadLetterRoutingKey("failed").withArgument("x-delivery-limit", 1)
+                    .build());
+            admin.declareBinding(new Binding(QUEUE, Binding.DestinationType.QUEUE, EXCHANGE, "allocation", null));
+            main.setQueueNames(QUEUE);
+            archiver.setQueueNames(dlq);
+            jdbc.update("UPDATE outbox_event SET publish_status='DEAD' WHERE id=?", eventId);
+            mvc.perform(post("/api/admin/outbox-events/publications/{eventId}/retry", eventId)
+                            .header(HttpHeaders.AUTHORIZATION, bearer).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsString(publishRequest)))
+                    .andExpect(status().isOk());
+            doThrow(new CannotAcquireLockException("模拟持续锁冲突")).when(allocationTarget).allocateOne(sessionId);
+
+            publishToTestQueue(eventId);
+            assertEquals(pendingBefore + 1, confirmedPendingCount());
+            archiver.start();
+            main.start();
+            awaitCondition(() -> queryCount("""
+                    SELECT COUNT(*) FROM waitlist_allocation_failure
+                    WHERE event_id=? AND dead_lettered_at IS NOT NULL AND broker_reason='delivery_limit'
+                        AND failure_code='DATABASE_LOCK'
+                    """, eventId) == 1, "Broker 死信未完成归档");
+            main.stop();
+            archiver.stop();
+            recover(eventId, bearer, publishRequest).andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.message").value("该请求ID已被其他重试操作使用"));
+
+            // 留下另一位候补和另一个名额，让重复分配可以被测试直接观察到。
+            jdbc.update("UPDATE activity_session SET capacity=2, remaining_capacity=2 WHERE id=?", sessionId);
+            long nextWaiting = insert("""
+                    INSERT INTO waitlist_entry(user_id, session_id, status) VALUES (?, ?, 'WAITING')
+                    """, ownerId, sessionId);
+            var recoveryStarted = new CountDownLatch(1);
+            var resumeRecovery = new CountDownLatch(1);
+            var lateDelivered = new CountDownLatch(1);
+            var calls = new AtomicInteger();
+            doAnswer(invocation -> {
+                calls.incrementAndGet();
+                recoveryStarted.countDown();
+                assertTrue(resumeRecovery.await(8, TimeUnit.SECONDS));
+                return invocation.callRealMethod();
+            }).when(allocationTarget).allocateOne(sessionId);
+
+            try (var pool = Executors.newSingleThreadExecutor()) {
+                var response = pool.submit(() -> recover(eventId, bearer, recoverRequest));
+                try {
+                    assertTrue(recoveryStarted.await(8, TimeUnit.SECONDS));
+                    main.setAfterReceivePostProcessors(message -> {
+                        lateDelivered.countDown();
+                        return message;
+                    });
+                    main.start();
+                    rabbit.send(EXCHANGE, "allocation", MessageBuilder.withBody(json.writeValueAsBytes(
+                                    new WaitlistAllocationMessage(eventId, sessionId)))
+                            .setMessageId(eventId).build());
+                    assertTrue(lateDelivered.await(8, TimeUnit.SECONDS));
+                    assertEquals(OutboxEventStatus.PENDING, events.selectById(eventId).getStatus());
+                } finally {
+                    resumeRecovery.countDown();
+                }
+                response.get(8, TimeUnit.SECONDS).andExpect(status().isOk());
+            }
+            main.stop();
+            recover(eventId, bearer, recoverRequest).andExpect(status().isOk());
+            recover(eventId, bearer, new RetryOutboxEventRequest(UUID.randomUUID(), "再次复核"))
+                    .andExpect(status().isConflict());
+
+            var event = events.selectById(eventId);
+            assertEquals(OutboxEventStatus.DONE, event.getStatus());
+            assertEquals(OutboxPublishStatus.CONFIRMED, event.getPublishStatus());
+            assertEquals(pendingBefore, confirmedPendingCount());
+            assertEquals(1, calls.get());
+            assertEquals("SUCCESS", waitingState());
+            assertEquals("WAITING", jdbc.queryForObject(
+                    "SELECT status FROM waitlist_entry WHERE id=?", String.class, nextWaiting));
+            assertEquals(1, remainingCapacity());
+            assertEquals(1, eventCount(notificationKey()));
+            assertEquals(1, queryCount("""
+                    SELECT COUNT(*) FROM outbox_event_retry_log WHERE id=? AND event_id=? AND operator_id=?
+                        AND action='DEAD_LETTER_RECOVERY' AND previous_retry_count=1
+                        AND previous_error LIKE '%DATABASE_LOCK%delivery_limit%'
+                    """, recoverRequest.requestId().toString(), eventId, ownerId));
+        } finally {
+            main.stop();
+            archiver.stop();
+            archiver.setQueueNames(RabbitMqTopologyConfiguration.ALLOCATION_DEAD_LETTER_QUEUE);
+            admin.deleteQueue(dlq);
+            admin.deleteExchange(dlx);
+            jdbc.update("DELETE FROM outbox_event_retry_log WHERE event_id=?", eventId);
+            jdbc.update("DELETE FROM waitlist_allocation_failure WHERE event_id=?", eventId);
+        }
+    }
+
+    private ResultActions recover(String eventId, String bearer, RetryOutboxEventRequest request) throws Exception {
+        return mvc.perform(post("/api/admin/waitlist-failures/{eventId}/recover", eventId)
+                .header(HttpHeaders.AUTHORIZATION, bearer).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(request)));
+    }
+
+    private long confirmedPendingCount() {
+        var snapshot = taskStatus.selectConsumptionStatus();
+        return snapshot == null ? 0 : snapshot.pendingCount();
+    }
+
+    private void publishToTestQueue(String eventId) {
+        // 只限制本轮扫描和投递目标，领取、发送确认和回写走正式代码
+        doReturn(List.of(eventId)).when(events).selectPublishCandidateIds(eq(TYPE), any(), anyInt());
+        doAnswer(invocation -> {
+            rabbit.send(EXCHANGE, "allocation", invocation.getArgument(2), invocation.getArgument(3));
+            return null;
+        }).when(rabbit).send(eq(RabbitMqTopologyConfiguration.EVENTS_EXCHANGE),
+                eq(routing.routingKeyForSession(sessionId)), any(Message.class), any(CorrelationData.class));
+        publicationJob.run();
     }
 
     @Test

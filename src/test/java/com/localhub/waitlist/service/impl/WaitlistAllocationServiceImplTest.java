@@ -12,6 +12,7 @@ import com.localhub.outbox.service.OutboxEventService;
 import com.localhub.reservation.domain.ReservationOrder;
 import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.mapper.ReservationOrderMapper;
+import com.localhub.user.mapper.AppUserMapper;
 import com.localhub.waitlist.domain.WaitlistEntry;
 import com.localhub.waitlist.domain.WaitlistStatus;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
@@ -64,6 +65,9 @@ class WaitlistAllocationServiceImplTest {
     private ReservationOrderMapper orderMapper;
 
     @Mock
+    private AppUserMapper users;
+
+    @Mock
     private OutboxEventService outboxEventService;
 
     private WaitlistAllocationServiceImpl service;
@@ -75,6 +79,7 @@ class WaitlistAllocationServiceImplTest {
                 activityMapper,
                 waitlistMapper,
                 orderMapper,
+                users,
                 outboxEventService,
                 CLOCK
         );
@@ -370,9 +375,9 @@ class WaitlistAllocationServiceImplTest {
         );
         session.setBookingStartTime(NOW.plusHours(beginHours));
         session.setBookingEndTime(NOW.plusHours(endHours));
-        stubWaitingEntry();
 
         assertFalse(service.allocateOne(100L));
+        verifyNoInteractions(waitlistMapper, users);
 
         verify(
                 sessionMapper,
@@ -397,7 +402,7 @@ class WaitlistAllocationServiceImplTest {
     }
 
     @Test
-    void allocateOne_shouldRejectUserWithConfirmedReservation() {
+    void allocateOne_shouldFailWaitingEntryWhenUserAlreadyHasReservation() {
         stubReadableSession(
                 ActivityStatus.PUBLISHED,
                 1
@@ -408,15 +413,8 @@ class WaitlistAllocationServiceImplTest {
                 100L
         )).thenReturn(1L);
 
-        BusinessException exception = assertThrows(
-                BusinessException.class,
-                () -> service.allocateOne(100L)
-        );
-
-        assertEquals(
-                ErrorCode.CONFLICT,
-                exception.getErrorCode()
-        );
+        assertFalse(service.allocateOne(100L));
+        verify(waitlistMapper).markFailed(200L, 100L, "已有有效预约，候补自动终止", NOW);
         verify(
                 sessionMapper,
                 never()
@@ -428,6 +426,21 @@ class WaitlistAllocationServiceImplTest {
                 orderMapper,
                 never()
         ).insert(any(ReservationOrder.class));
+    }
+
+    @Test
+    void allocateOne_shouldStopAfterTwentyInvalidHeads() {
+        stubReadableSession(ActivityStatus.PUBLISHED, 1);
+        var entry = new WaitlistEntry();
+        entry.setId(200L);
+        entry.setUserId(30L);
+        when(waitlistMapper.selectFirstWaitingForUpdate(100L)).thenReturn(entry);
+        when(users.selectEnabledAuthVersionForShare(30L)).thenReturn(null);
+
+        assertFalse(service.allocateOne(100L));
+        verify(waitlistMapper, times(20)).selectFirstWaitingForUpdate(100L);
+        verify(waitlistMapper, times(20)).markFailed(200L, 100L, "账号已禁用，无法候补转正", NOW);
+        verifyNoInteractions(orderMapper, outboxEventService);
     }
 
     @Test
@@ -583,7 +596,8 @@ class WaitlistAllocationServiceImplTest {
         entry.setJoinedAt(NOW.minusMinutes(10));
 
         when(waitlistMapper.selectFirstWaitingForUpdate(100L))
-                .thenReturn(entry);
+                .thenReturn(entry, (WaitlistEntry) null);
+        when(users.selectEnabledAuthVersionForShare(30L)).thenReturn(0L);
     }
 
     /**

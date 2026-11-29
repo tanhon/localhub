@@ -176,7 +176,7 @@ Service拒绝不存在的账号（401）和非启用账号（403），这一检�
 
 取消预约在满足条件时可在同一事务内登记 `WAITLIST_CAPACITY_AVAILABLE`。发布 Job 用短事务领取、事务外发送、短事务回写。过期领取可接管，旧标识不能覆盖新结果。Broker 确认与业务完成分别记录。
 
-主消费者在 MySQL 事务内复核候补资格，提交后 ACK；无效消息直接转入死信，可重试故障由 Broker 策略限制。死信监听器独立归档应用原因和 Broker 原因，提交后 ACK。管理员可查 `GET /api/admin/waitlist-failures`，当前没有死信重放入口；发布失败的人工重发是另一个管理入口。候补轮询和本地站内通知继续保留。
+主消费者在 MySQL 事务内复核候补资格，提交后 ACK。无效消息直接转入死信，可重试故障由 Broker 策略限制。死信监听器独立归档应用和 Broker 原因，提交后 ACK。管理员可查 `GET /api/admin/waitlist-failures`，并通过 `POST /api/admin/waitlist-failures/{eventId}/recover` 复核有合格死信归档且发布已确认、业务仍待处理的事件。复核、审计和事件完成同事务提交，原请求重放只返回已有结果。发布重发、本地通知重试和消费死信恢复分别记录审计操作类型。候补轮询和本地站内通知继续保留。
 
 仓库不再使用 `local-mq`。启动用 `local`，准备 RabbitMQ 凭据和完整 schema。只演示 MySQL 轮询时保持下列默认值；要演示 RabbitMQ 路径时才显式设为 `true`：
 
@@ -194,7 +194,9 @@ Service拒绝不存在的账号（401）和非启用账号（403），这一检�
 
 发布 Job 每轮最多扫描 5 个候选 ID。`localhub.outbox.publication.workers` 支持 `1` 到 `5`，默认 `1` 走串行。并发时，工作线程处理完一条才取下一条并领取。本地定向回归 33 项通过。50 条积压的本地对照中，双线程将清空耗时中位数从 5.975 秒降至 5.478 秒。[实现与实测记录](explainers/markdown/outbox-publication-worker-pool.md)
 
-站内通知独立队列、死信人工重放与生产告警仍留在[待办池](backlog.md)。
+升级已有库时，按 `schema.sql` 给 `outbox_event_retry_log` 补齐 `action` 列及约束。新增操作类型以前，能关联到 `WAITLIST_CAPACITY_AVAILABLE` 事件的审计来自发布重发，新增列时将这部分历史数据回填为 `PUBLICATION_RETRY`，保留旧请求的幂等重放。
+
+站内通知独立队列、无死信归档的长期未完成事件及生产告警仍留在[待办池](backlog.md)。
 
 ### V2-D：Redis 撤销、公开缓存与预热
 

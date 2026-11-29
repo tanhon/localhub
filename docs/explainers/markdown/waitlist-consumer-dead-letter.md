@@ -63,11 +63,11 @@ public Declarables waitlistAllocationDeadLetterTopology() {
 |---|---|
 | Virtual host | `/` |
 | Name | `localhub-waitlist-allocation-recovery` |
-| Pattern | `^localhub[.]waitlist[.]allocate$` |
+| Pattern | `^localhub[.]waitlist[.]allocate([.][1-9][0-9]*)?$` |
 | Apply to | `Quorum queues` |
 | Priority | `0` |
 
-这个表达式只匹配候补主队列，不匹配死信队列。在 `Definition` 逐项填写下表。数字项选择数字类型。
+这个表达式匹配无后缀的主队列和 `.1`、`.2` 等主分片，排除 `.dlq` 死信队列。在 `Definition` 逐项填写下表。数字项选择数字类型。
 
 | 键 | 值 | 作用 |
 |---|---|---|

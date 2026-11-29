@@ -145,6 +145,13 @@ public class OutboxPublicationServiceImpl implements OutboxPublicationService {
 		) == 1;
 	}
 
+	@Override
+	@Transactional(isolation = Isolation.READ_COMMITTED,
+			timeoutString = "${localhub.outbox.jdbc.transaction-timeout-seconds:2}")
+	public boolean recordInvalidPayload(OutboxPublicationClaim claim) {
+		return eventMapper.markPublishDead(claim, utcNow()) == 1;
+	}
+
 	/**
 	 * 获取与数据库一致的UTC毫秒时间
 	 */

@@ -286,13 +286,16 @@ class OutboxIT {
     }
 
     @Test
-    void publicationAdminPage_shouldFilterByPublishStatusRatherThanBusinessStatus() {
+    void publicationAdminPage_shouldOnlyShowPendingBusinessEventsWithTheRequestedPublishStatus() {
         long baseline = events.countPublicationsForAdmin(OutboxPublishStatus.DEAD);
         var dead = createRoutingFixture(
                 OutboxEventType.WAITLIST_CAPACITY_AVAILABLE, OutboxEventStatus.PENDING, OutboxPublishStatus.DEAD
         );
         var ready = createRoutingFixture(
-                OutboxEventType.WAITLIST_CAPACITY_AVAILABLE, OutboxEventStatus.DEAD, OutboxPublishStatus.READY
+                OutboxEventType.WAITLIST_CAPACITY_AVAILABLE, OutboxEventStatus.PENDING, OutboxPublishStatus.READY
+        );
+        var completed = createRoutingFixture(
+                OutboxEventType.WAITLIST_CAPACITY_AVAILABLE, OutboxEventStatus.DONE, OutboxPublishStatus.DEAD
         );
         var notification = createDead();
         var anchor = jdbc.queryForObject("SELECT MAX(updated_at) FROM outbox_event", LocalDateTime.class)
@@ -300,6 +303,7 @@ class OutboxIT {
         jdbc.update("UPDATE outbox_event SET updated_at=? WHERE id=?", anchor, dead.getId());
         jdbc.update("UPDATE outbox_event SET updated_at=? WHERE id=?", anchor.plusSeconds(1), ready.getId());
         jdbc.update("UPDATE outbox_event SET updated_at=? WHERE id=?", anchor.plusSeconds(2), notification.getId());
+        jdbc.update("UPDATE outbox_event SET updated_at=? WHERE id=?", anchor.plusSeconds(3), completed.getId());
 
         var page = writer.listPublicationsForAdmin(new AdminOutboxPublicationQuery(null, 1, 1));
 
@@ -312,6 +316,7 @@ class OutboxIT {
         assertEquals(5L, result.publishAttemptCount());
         assertEquals("PublishAttemptLimitReached", result.publishLastError());
         assertEquals(anchor, result.updatedAt());
+        assertEquals(OutboxPublishStatus.DEAD, writer.getEventForAdmin(UUID.fromString(completed.getId())).publishStatus());
     }
 
     @Test
@@ -340,15 +345,19 @@ class OutboxIT {
         assertEquals(event.getId(), audit.getEventId());
         assertEquals(userId, audit.getOperatorId());
         assertEquals("已修复路由", audit.getReason());
+        assertEquals(OutboxEventRetryAction.PUBLICATION_RETRY, audit.getAction());
         assertEquals(5, audit.getPreviousRetryCount());
         assertEquals("PublishAttemptLimitReached", audit.getPreviousError());
 
-        // 模拟后台随后完成发布，重复提交原请求不能再次把事件恢复为 READY
-        jdbc.update("UPDATE outbox_event SET publish_status='CONFIRMED' WHERE id=?", event.getId());
+        // 模拟消费完成但发布状态为 DEAD。原请求重放仍成功，新请求不能再恢复。
+        jdbc.update("UPDATE outbox_event SET publish_status='DEAD', status='DONE' WHERE id=?", event.getId());
         retries.retryDeadPublication(userId, eventId, request);
-        assertEquals(OutboxPublishStatus.CONFIRMED, events.selectById(event.getId()).getPublishStatus());
-        assertEquals(ErrorCode.CONFLICT, assertThrows(BusinessException.class, () ->
-                retries.retryDeadPublication(userId, eventId, newRetryRequest("再次重发"))).getErrorCode());
+        assertEquals(OutboxPublishStatus.DEAD, events.selectById(event.getId()).getPublishStatus());
+        var conflict = assertThrows(BusinessException.class, () ->
+                retries.retryDeadPublication(userId, eventId, newRetryRequest("再次重发")));
+        assertEquals(ErrorCode.CONFLICT, conflict.getErrorCode());
+        assertTrue(conflict.getMessage().contains("已完成业务处理"));
+        assertEquals(0, events.restoreDeadPublication(event.getId(), utc(START)));
     }
 
     @Test

@@ -96,13 +96,14 @@ public class OutboxEventProcessingServiceImpl implements OutboxEventProcessingSe
         }
 
         // 行锁持有到事务结束，处理开始后即使领取到期也须等待本事务结束。
-        if (!outboxEvent.getProcessingLeaseUntil().isAfter(utcNow())) {
+        if (outboxEvent.getProcessingLeaseUntil() == null || !outboxEvent.getProcessingLeaseUntil().isAfter(utcNow())) {
             return false;
         }
 
         if (outboxEvent.getEventType() == OutboxEventType.RESERVATION_CONFIRMED) {
             var payload = jsonMapper.readValue(outboxEvent.getPayload(), ReservationConfirmedPayload.class);
             if (payload == null || payload.userId() == null || payload.userId() <= 0 || payload.orderId() == null || payload.orderId() <= 0
+                    || payload.activityTitle() == null || payload.activityTitle().isBlank()
                     || !("RESERVATION_CONFIRMED:" + payload.orderId()).equals(outboxEvent.getDedupKey()))
                 throw new IllegalStateException("预约事件内容不合法");
             notificationService.createReservationConfirmed(payload.userId(), payload.orderId(), payload.activityTitle(), outboxEvent.getCreatedAt());

@@ -148,8 +148,8 @@ class WaitlistAllocationListenerIT {
             assertTrue(processing.await(8, TimeUnit.SECONDS), "真实消息未到达分配方法");
             assertEquals(0, nextDelivery().failedCount());
             assertEquals("PENDING", status(eventId));
-            // 预取为 1：第一条未确认时，第二条仍在 Broker 待投递
-            assertEquals(1, admin.getQueueInfo(TEST_QUEUE).getMessageCount());
+            // 预取为 1：第一条事务未提交时，监听器不能收到第二条。
+            assertNull(deliveries.poll(200, TimeUnit.MILLISECONDS));
 
             release.countDown();
             assertEquals(0, nextDelivery().failedCount());
@@ -244,6 +244,28 @@ class WaitlistAllocationListenerIT {
         assertNull(rabbit.receive(TEST_DLQ), "归档提交后应确认两次死信投递");
         assertEquals(1, archivedCount());
         assertArchivedCause("rejected", "INVALID_JSON");
+        verifyNoMoreInteractions(allocation);
+    }
+
+    @Test
+    void invalidStoredPayloadIsDeadLetteredWithoutRetry() {
+        jdbc.update("UPDATE outbox_event SET payload=JSON_OBJECT('sessionId', '100') WHERE id=?", eventId);
+        send(eventId);
+        container.start();
+
+        assertDeadLetter("invalid-stored-payload", "rejected", "INVALID_EVENT_PAYLOAD", 0);
+        assertEquals("PENDING", status(eventId));
+        verifyNoMoreInteractions(allocation);
+    }
+
+    @Test
+    void deadBusinessEventIsDeadLetteredWithoutRetry() {
+        jdbc.update("UPDATE outbox_event SET status='DEAD' WHERE id=?", eventId);
+        send(eventId);
+        container.start();
+
+        assertDeadLetter("dead-business-event", "rejected", "INVALID_EVENT_STATUS", 0);
+        assertEquals("DEAD", status(eventId));
         verifyNoMoreInteractions(allocation);
     }
 

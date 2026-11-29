@@ -5,6 +5,7 @@ import com.localhub.common.exception.BusinessException;
 import com.localhub.notification.service.NotificationService;
 import com.localhub.outbox.domain.*;
 import com.localhub.outbox.mapper.OutboxEventMapper;
+import com.localhub.outbox.payload.ReservationConfirmedPayload;
 import com.localhub.outbox.payload.WaitlistSuccessPayload;
 import com.localhub.outbox.service.impl.*;
 import org.junit.jupiter.api.Test;
@@ -70,6 +71,43 @@ class OutboxServicesTest {
     }
 
     @Test
+    void reservationWriterTruncatesToUtcMilliseconds() {
+        var subMillisecondClock = Clock.fixed(NOW.plusNanos(700_000), CLOCK.getZone());
+        var reservationWriter = new OutboxEventServiceImpl(mapper, json, subMillisecondClock);
+        when(mapper.insert(any(OutboxEvent.class))).thenReturn(1);
+
+        reservationWriter.recordReservationConfirmed(7L, 9001L, "活动");
+
+        var captor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(mapper).insert(captor.capture());
+        var event = captor.getValue();
+        assertEquals(UTC, event.getCreatedAt());
+        assertEquals(UTC, event.getNextRetryAt());
+        assertEquals(UTC, event.getUpdatedAt());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 9001, 活动", "7, -1, 活动", "7, 9001,", "7, 9001, ' '"})
+    void reservationWriterRejectsInvalidInput(Long userId, Long orderId, String title) {
+        assertThrows(BusinessException.class, () -> writer.recordReservationConfirmed(userId, orderId, title));
+        verifyNoInteractions(mapper);
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" "})
+    void reservationProcessorRejectsMissingTitle(String title) {
+        var event = event();
+        event.setEventType(OutboxEventType.RESERVATION_CONFIRMED);
+        event.setDedupKey("RESERVATION_CONFIRMED:9001");
+        event.setPayload(json.writeValueAsString(new ReservationConfirmedPayload(7L, 9001L, title)));
+        when(mapper.selectByIdForUpdate(ID)).thenReturn(event);
+
+        assertThrows(IllegalStateException.class, () -> processor.processOne(CLAIM));
+        verifyNoInteractions(notifications);
+    }
+
+    @Test
     void writer_shouldRejectZeroRowsAndPropagateDatabaseFailure() {
         assertThrows(BusinessException.class, () -> writer.recordWaitlistSuccess(7L, 300L, 9001L, "活动"));
         var error = new DataAccessResourceFailureException("TEST_DB_FAILURE");
@@ -107,11 +145,12 @@ class OutboxServicesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "DONE", "DEAD", "expired", "new-attempt"})
+    @ValueSource(strings = {"missing", "DONE", "DEAD", "expired", "new-attempt", "null-lease"})
     void processor_shouldSkipWithoutNotificationOrFailureRecording(String scenario) {
         var event = event();
         if (scenario.equals("DONE") || scenario.equals("DEAD")) event.setStatus(OutboxEventStatus.valueOf(scenario));
         if (scenario.equals("expired")) event.setProcessingLeaseUntil(UTC);
+        if (scenario.equals("null-lease")) event.setProcessingLeaseUntil(null);
         if (scenario.equals("new-attempt")) event.setProcessingAttemptId(UUID.randomUUID().toString());
         when(mapper.selectByIdForUpdate(ID)).thenReturn(scenario.equals("missing") ? null : event);
         assertFalse(processor.processOne(CLAIM));

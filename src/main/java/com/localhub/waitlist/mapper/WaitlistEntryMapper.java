@@ -59,6 +59,10 @@ public interface WaitlistEntryMapper extends BaseMapper<WaitlistEntry> {
                 ON a.id = s.activity_id
             WHERE w.status = 'WAITING'
                 AND w.session_id > #{afterSessionId}
+                AND NOT EXISTS (
+                    SELECT 1 FROM hot_session_control h
+                    WHERE h.session_id = s.id AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                )
                 AND (
                     a.status = 'CANCELLED'
                     OR s.status = 'CANCELLED'
@@ -352,6 +356,15 @@ public interface WaitlistEntryMapper extends BaseMapper<WaitlistEntry> {
             @Param("sessionId") Long sessionId
     );
 
+    /** 结束已锁定且仍在等待的无效队首。 */
+    @Update("""
+            UPDATE waitlist_entry
+            SET status = 'FAILED', failure_reason = #{reason}, processed_at = #{now}, updated_at = #{now}
+            WHERE id = #{entryId} AND session_id = #{sessionId} AND status = 'WAITING'
+            """)
+    void markFailed(@Param("entryId") Long entryId, @Param("sessionId") Long sessionId,
+                    @Param("reason") String reason, @Param("now") LocalDateTime now);
+
     /**
      * 将仍在等待的候补关联到正式预约中
      *
@@ -403,6 +416,10 @@ public interface WaitlistEntryMapper extends BaseMapper<WaitlistEntry> {
                 AND s.booking_end_time > #{now}
                 AND s.start_time > #{now}
                 AND s.remaining_capacity > 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM hot_session_control h
+                    WHERE h.session_id = s.id AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                )
                 AND EXISTS (
                     SELECT
                         1

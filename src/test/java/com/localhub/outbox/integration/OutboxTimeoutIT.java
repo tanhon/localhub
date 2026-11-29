@@ -252,6 +252,8 @@ class OutboxTimeoutIT {
         assertEquals(OutboxEventStatus.PENDING, detail.status());
         assertEquals(1, events.markDone(signal, confirmedAt.plusSeconds(1)));
         assertEquals(consumptionBefore, status.selectConsumptionStatus());
+        jdbc.update("UPDATE outbox_event SET publish_status='DEAD' WHERE id=?", signal);
+        assertEquals(publicationBefore, status.selectPublicationStatus(now, recentSince));
     }
 
     private OutboxEventProcessingJob newJob() {

@@ -9,6 +9,9 @@ import com.localhub.outbox.service.OutboxPublicationService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.amqp.AmqpException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -102,6 +105,24 @@ class OutboxPublicationJobTest {
         verify(publication).claimForPublish(FIRST.eventId(), TYPE, 30L);
         verify(publication).claimForPublish(SECOND.eventId(), TYPE, 30L);
         verifyNoMoreInteractions(publication);
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"null", "{}", "{\"sessionId\":null}", "{\"sessionId\":0}", "{\"sessionId\":-1}",
+            "{\"sessionId\":731.9}", "{\"sessionId\":\"731\"}", "{\"sessionId\":9223372036854775808}",
+            "{", "{\"sessionId\":731} {}"})
+    void invalidPayloadStopsPublishingWithoutSchedulingRetry(String json) throws InterruptedException {
+        var invalid = new OutboxPublicationClaim(FIRST.eventId(), TYPE, FIRST.attemptId(), json);
+        when(publication.claimForPublish(FIRST.eventId(), TYPE, 30L)).thenReturn(Optional.of(invalid));
+
+        job.run();
+
+        verify(publication).recordInvalidPayload(invalid);
+        verify(publication, never()).recordPublishFailure(any(), any());
+        verify(publication, never()).confirmPublished(invalid);
+        verify(publisher).publish(new WaitlistAllocationMessage(SECOND.eventId(), 100L));
+        verifyNoMoreInteractions(publisher);
     }
 
     @Test

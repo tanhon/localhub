@@ -36,7 +36,7 @@ public interface OutboxPublicationService {
 	 * 登记本次发布失败，按次数安排退避或停止自动发布
 	 *
 	 * @param claim 本次发布使用的领取凭证
-	 * @param failure 发送或构造消息时产生的运行时异常
+	 * @param failure 发送消息时产生的运行时异常
 	 * @return true表示已登记，false表示当前尝试不能回写
 	 */
 	boolean recordPublishFailure(
@@ -44,6 +44,7 @@ public interface OutboxPublicationService {
 			RuntimeException failure
 	);
 
-
+	/** 当前领取的事件正文非法时，直接停止自动发布。 */
+	boolean recordInvalidPayload(OutboxPublicationClaim claim);
 
 }

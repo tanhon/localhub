@@ -724,8 +724,11 @@ CREATE TABLE IF NOT EXISTS outbox_event_retry_log
     reason               VARCHAR(200)                                   NOT NULL
         COMMENT '人工重试理由',
 
+    action               VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'EVENT_RETRY'
+        COMMENT '人工操作类型：EVENT_RETRY/PUBLICATION_RETRY/DEAD_LETTER_RECOVERY',
+
     previous_retry_count INT                                            NOT NULL
-        COMMENT '恢复前已记录的处理失败次数',
+        COMMENT '恢复前的处理失败次数、发布领取次数或可恢复死信归档数',
 
     previous_error       VARCHAR(1000)                                  NULL
         COMMENT '恢复前的最近失败摘要',
@@ -738,7 +741,9 @@ CREATE TABLE IF NOT EXISTS outbox_event_retry_log
     INDEX idx_outbox_retry_log_event (event_id, created_at),
 
     CONSTRAINT chk_outbox_retry_log_previous_count
-        CHECK (previous_retry_count >= 0)
+        CHECK (previous_retry_count >= 0),
+    CONSTRAINT chk_outbox_retry_log_action
+        CHECK (action IN ('EVENT_RETRY', 'PUBLICATION_RETRY', 'DEAD_LETTER_RECOVERY'))
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci

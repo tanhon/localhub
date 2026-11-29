@@ -77,7 +77,8 @@ class WaitlistSettlementBatchIT {
 
     @DynamicPropertySource
     static void isolatedDatabase(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://127.0.0.1:3306/" + SCHEMA + "?rewriteBatchedStatements=true");
+        String port = System.getProperty("localhub.settlement.port", "3306");
+        registry.add("spring.datasource.url", () -> "jdbc:mysql://127.0.0.1:" + port + "/" + SCHEMA + "?rewriteBatchedStatements=true");
         byte[] testKey = new byte[32];
         new SecureRandom().nextBytes(testKey);
         registry.add("localhub.jwt.secret-base64", () -> Base64.getEncoder().encodeToString(testKey));

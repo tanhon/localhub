@@ -7,6 +7,7 @@ import com.localhub.outbox.domain.OutboxEvent;
 import com.localhub.outbox.domain.OutboxEventStatus;
 import com.localhub.outbox.domain.OutboxEventType;
 import com.localhub.outbox.domain.OutboxPublishStatus;
+import com.localhub.outbox.dto.RetryOutboxEventRequest;
 import com.localhub.outbox.mapper.OutboxEventMapper;
 import com.localhub.outbox.service.OutboxEventProcessingService;
 import com.localhub.outbox.service.OutboxEventFailureService;
@@ -18,6 +19,7 @@ import com.localhub.waitlist.mapper.WaitlistEntryMapper;
 import com.localhub.waitlist.job.WaitlistAllocationJob;
 import com.localhub.waitlist.service.WaitlistAllocationService;
 import com.localhub.waitlist.service.WaitlistAllocationMessageService;
+import com.localhub.waitlist.service.WaitlistAllocationFailureService;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -50,6 +52,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 /**
@@ -96,6 +99,9 @@ public class WaitlistAllocationIT {
 
     @Autowired
     private WaitlistAllocationMessageService messageService;
+
+    @Autowired
+    private WaitlistAllocationFailureService deadLetters;
 
     // 测试活动的创建者和第一名候补用户
     private Long userId;
@@ -311,6 +317,52 @@ public class WaitlistAllocationIT {
         assertFalse(waitlistEntryMapper.selectSessionIdsForAllocation(sessionId, now, 20)
                 .contains(sessionId));
         assertStoredState(1, 0L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void allocationSkipsInvalidHeadAndPromotesTheNextUser(boolean disabled) {
+        prepareBookableSession();
+        createLaterUser();
+        var now = LocalDateTime.now(clock);
+        long first = createWaitingEntry(userId, now.minusMinutes(10));
+        long second = createWaitingEntry(laterUserId, now.minusMinutes(5));
+        if (disabled) {
+            jdbcTemplate.update("UPDATE app_user SET status='DISABLED' WHERE id=?", userId);
+        } else {
+            jdbcTemplate.update("UPDATE activity_session SET capacity=2 WHERE id=?", sessionId);
+            jdbcTemplate.update("""
+                    INSERT INTO reservation_order (user_id, session_id, status)
+                    VALUES (?, ?, 'CONFIRMED')
+                    """, userId, sessionId);
+        }
+
+        assertTrue(allocationService.allocateOne(sessionId));
+
+        assertEquals("FAILED", jdbcTemplate.queryForObject("SELECT status FROM waitlist_entry WHERE id=?", String.class, first));
+        assertEquals(disabled ? "账号已禁用，无法候补转正" : "已有有效预约，候补自动终止",
+                jdbcTemplate.queryForObject("SELECT failure_reason FROM waitlist_entry WHERE id=?", String.class, first));
+        assertEquals("SUCCESS", jdbcTemplate.queryForObject("SELECT status FROM waitlist_entry WHERE id=?", String.class, second));
+        assertStoredState(0, disabled ? 1L : 2L);
+    }
+
+    @Test
+    void ordinaryScansExcludeHotSessionsUntilModeReturnsToOrdinary() {
+        prepareBookableSession();
+        var now = LocalDateTime.now(clock);
+        createWaitingEntry(userId, now.minusMinutes(10));
+        jdbcTemplate.update("INSERT INTO hot_session_control(session_id, phase) VALUES (?, 'PAUSED')", sessionId);
+        try {
+            assertFalse(waitlistEntryMapper.selectSessionIdsForAllocation(sessionId - 1, now, 20).contains(sessionId));
+            var afterStart = now.plusDays(1);
+            assertFalse(waitlistEntryMapper.selectSessionIdsNeedingSettlement(sessionId - 1, afterStart, 20).contains(sessionId));
+
+            jdbcTemplate.update("UPDATE hot_session_control SET phase='DISABLED' WHERE session_id=?", sessionId);
+            assertTrue(waitlistEntryMapper.selectSessionIdsForAllocation(sessionId - 1, now, 20).contains(sessionId));
+            assertTrue(waitlistEntryMapper.selectSessionIdsNeedingSettlement(sessionId - 1, afterStart, 20).contains(sessionId));
+        } finally {
+            jdbcTemplate.update("DELETE FROM hot_session_control WHERE session_id=?", sessionId);
+        }
     }
 
     @ParameterizedTest
@@ -562,6 +614,105 @@ public class WaitlistAllocationIT {
         assertStoredState(1, 0L);
         assertStillWaiting(waiting);
         assertSignalState(signal, OutboxEventStatus.PENDING);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoveryRejectsInFlightOrMismatchedDelivery(boolean archivedMismatch) {
+        prepareBookableSession();
+        long waiting = createWaitingEntry(userId, LocalDateTime.now(clock).minusMinutes(10));
+        var signal = createConfirmedSignal();
+        var request = new RetryOutboxEventRequest(UUID.randomUUID(), "核对归档");
+        saveRecoveryEvidence(signal, archivedMismatch ? "SESSION_MISMATCH" : "PROCESSING_ERROR",
+                archivedMismatch ? LocalDateTime.now(clock) : null);
+
+        var conflict = assertThrows(BusinessException.class,
+                () -> deadLetters.recoverDeadLetteredEvent(userId, signal, request));
+        assertEquals(ErrorCode.CONFLICT, conflict.getErrorCode());
+        assertTrue(conflict.getMessage().contains("尚未确认进入可恢复的消费死信"));
+        assertEquals(0, recoveryAuditCount(request));
+        assertEquals(OutboxEventStatus.PENDING, outboxEventMapper.selectById(signal.toString()).getStatus());
+        assertStillWaiting(waiting);
+        assertStoredState(1, 0L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoveryCanCompleteWithoutAllocationWhenWindowClosedOrHot(boolean hot) {
+        prepareBookableSession();
+        var now = LocalDateTime.now(clock);
+        long waiting = createWaitingEntry(userId, now.minusMinutes(10));
+        var signal = createConfirmedSignal();
+        var request = new RetryOutboxEventRequest(UUID.randomUUID(), "复核候补");
+        saveRecoveryEvidence(signal, "DATABASE_LOCK", now.minusSeconds(3));
+        saveRecoveryEvidence(signal, null, now.minusSeconds(2));
+        saveRecoveryEvidence(signal, "SESSION_MISMATCH", now.minusSeconds(1));
+        if (hot) {
+            jdbcTemplate.update("INSERT INTO hot_session_control(session_id, phase) VALUES (?, 'READY')", sessionId);
+        } else {
+            jdbcTemplate.update("UPDATE activity_session SET booking_end_time=? WHERE id=?", now.minusMinutes(1), sessionId);
+        }
+
+        try {
+            deadLetters.recoverDeadLetteredEvent(userId, signal, request);
+
+            var event = outboxEventMapper.selectById(signal.toString());
+            assertEquals(OutboxEventStatus.DONE, event.getStatus());
+            assertEquals(OutboxPublishStatus.CONFIRMED, event.getPublishStatus());
+            assertEquals(1, recoveryAuditCount(request));
+            var audit = jdbcTemplate.queryForMap(
+                    "SELECT previous_retry_count, previous_error FROM outbox_event_retry_log WHERE id=?",
+                    request.requestId().toString());
+            assertEquals(2, audit.get("previous_retry_count"));
+            assertTrue(audit.get("previous_error").toString().contains("failureCode=UNKNOWN"));
+            assertStillWaiting(waiting);
+            assertStoredState(1, 0L);
+        } finally {
+            if (hot) jdbcTemplate.update("DELETE FROM hot_session_control WHERE session_id=?", sessionId);
+        }
+    }
+
+    @Test
+    void recoveryRollsBackAuditAndCapacityWhenAllocationThrows() {
+        prepareBookableSession();
+        var now = LocalDateTime.now(clock);
+        long waiting = createWaitingEntry(userId, now.minusMinutes(10));
+        var signal = createConfirmedSignal();
+        var request = new RetryOutboxEventRequest(UUID.randomUUID(), "复核候补");
+        saveRecoveryEvidence(signal, "PROCESSING_ERROR", now);
+        doThrow(new DataIntegrityViolationException("模拟建单失败"))
+                .when(reservationOrderMapper).insert(any(ReservationOrder.class));
+
+        assertThrows(DataIntegrityViolationException.class,
+                () -> deadLetters.recoverDeadLetteredEvent(userId, signal, request));
+
+        assertEquals(0, recoveryAuditCount(request));
+        assertEquals(OutboxEventStatus.PENDING, outboxEventMapper.selectById(signal.toString()).getStatus());
+        assertStillWaiting(waiting);
+        assertStoredState(1, 0L);
+        assertEquals(0L, countSuccessEventsForEntry(waiting));
+    }
+
+    private UUID createConfirmedSignal() {
+        UUID signal = createAllocationSignal();
+        jdbcTemplate.update("""
+                UPDATE outbox_event SET publish_status='CONFIRMED', publish_attempt_id=NULL, publish_lease_until=NULL
+                WHERE id=?
+                """, signal.toString());
+        return signal;
+    }
+
+    private void saveRecoveryEvidence(UUID event, String failureCode, LocalDateTime archivedAt) {
+        String key = UUID.randomUUID().toString().replace("-", "") + event.toString().replace("-", "");
+        jdbcTemplate.update("""
+                INSERT INTO waitlist_allocation_failure(failure_key, event_id, failure_code, broker_reason, dead_lettered_at)
+                VALUES (?, ?, ?, 'delivery_limit', ?)
+                """, key, event.toString(), failureCode, archivedAt);
+    }
+
+    private int recoveryAuditCount(RetryOutboxEventRequest request) {
+        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM outbox_event_retry_log WHERE id=?",
+                Integer.class, request.requestId().toString());
     }
 
     private void handleSameSignalConcurrently(UUID signal) throws Exception {
@@ -896,6 +1047,8 @@ public class WaitlistAllocationIT {
     @AfterEach
     void tearDown() {
         for (UUID id : allocationSignalIds) {
+            jdbcTemplate.update("DELETE FROM outbox_event_retry_log WHERE event_id=?", id.toString());
+            jdbcTemplate.update("DELETE FROM waitlist_allocation_failure WHERE event_id=?", id.toString());
             assertEquals(1, jdbcTemplate.update("DELETE FROM outbox_event WHERE id=?", id.toString()));
         }
         for (Long additionalSessionId : additionalSessionIds) {

@@ -1,19 +1,37 @@
 package com.localhub.waitlist.service.impl;
 
+import com.localhub.common.exception.BusinessException;
+import com.localhub.common.exception.ErrorCode;
 import com.localhub.common.response.PageResponse;
+import com.localhub.outbox.domain.OutboxEventRetryAction;
+import com.localhub.outbox.domain.OutboxEventRetryLog;
+import com.localhub.outbox.domain.OutboxEventStatus;
+import com.localhub.outbox.domain.OutboxPublishStatus;
+import com.localhub.outbox.dto.RetryOutboxEventRequest;
+import com.localhub.outbox.mapper.OutboxEventMapper;
+import com.localhub.outbox.mapper.OutboxEventRetryLogMapper;
+import com.localhub.outbox.payload.WaitlistCapacityAvailablePayload;
 import com.localhub.waitlist.domain.WaitlistAllocationFailureCode;
 import com.localhub.waitlist.dto.AdminWaitlistFailureQuery;
 import com.localhub.waitlist.dto.AdminWaitlistFailureResponse;
 import com.localhub.waitlist.mapper.WaitlistAllocationFailureMapper;
 import com.localhub.waitlist.service.WaitlistAllocationFailureService;
+import com.localhub.waitlist.service.WaitlistAllocationService;
 import org.springframework.amqp.core.Message;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -24,9 +42,26 @@ import java.util.UUID;
 public class WaitlistAllocationFailureServiceImpl implements WaitlistAllocationFailureService {
 
     private final WaitlistAllocationFailureMapper mapper;
+    private final OutboxEventMapper eventMapper;
+    private final OutboxEventRetryLogMapper retryLogMapper;
+    private final WaitlistAllocationService allocationService;
+    private final JsonMapper jsonMapper;
+    private final Clock clock;
 
-    public WaitlistAllocationFailureServiceImpl(WaitlistAllocationFailureMapper mapper) {
+    public WaitlistAllocationFailureServiceImpl(
+            WaitlistAllocationFailureMapper mapper,
+            OutboxEventMapper eventMapper,
+            OutboxEventRetryLogMapper retryLogMapper,
+            WaitlistAllocationService allocationService,
+            JsonMapper jsonMapper,
+            Clock clock
+    ) {
         this.mapper = mapper;
+        this.eventMapper = eventMapper;
+        this.retryLogMapper = retryLogMapper;
+        this.allocationService = allocationService;
+        this.jsonMapper = jsonMapper;
+        this.clock = clock;
     }
 
 
@@ -85,6 +120,76 @@ public class WaitlistAllocationFailureServiceImpl implements WaitlistAllocationF
                 : mapper.listArchived(eventId, query.offset(), query.pageSize());
 
         return PageResponse.of(total, query.pageNum(), query.pageSize(), records);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void recoverDeadLetteredEvent(Long operatorId, UUID eventId, RetryOutboxEventRequest request) {
+        if (operatorId == null || operatorId <= 0) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "未认证的身份");
+        }
+        if (eventId == null || request == null || request.requestId() == null
+                || request.reason() == null || request.reason().isBlank() || request.reason().length() > 200) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "参数不合法");
+        }
+
+        String eventKey = eventId.toString();
+        String requestKey = request.requestId().toString();
+        String reason = request.reason();
+        var action = OutboxEventRetryAction.DEAD_LETTER_RECOVERY;
+        var event = eventMapper.selectPublicationForUpdate(eventKey);
+        if (event == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "事件不存在");
+        }
+
+        var existing = retryLogMapper.selectById(requestKey);
+        if (existing != null) {
+            if (existing.matches(action, eventKey, operatorId, reason)) {
+                return;
+            }
+            throw new BusinessException(ErrorCode.CONFLICT, "该请求ID已被其他重试操作使用");
+        }
+
+        if (event.getStatus() == OutboxEventStatus.DONE) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该事件已完成业务处理，无需恢复");
+        }
+        if (event.getStatus() != OutboxEventStatus.PENDING || event.getPublishStatus() != OutboxPublishStatus.CONFIRMED) {
+            throw new BusinessException(ErrorCode.CONFLICT, "只有发布已确认且待处理的事件允许消费死信恢复");
+        }
+        var archive = mapper.selectRecoverableArchive(eventKey);
+        if (archive == null) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该事件尚未确认进入可恢复的消费死信，请等待消费或核对死信归档");
+        }
+        Long sessionId = WaitlistCapacityAvailablePayload.parseSessionIdOrNull(jsonMapper, event.getPayload());
+        if (sessionId == null) {
+            throw new BusinessException(ErrorCode.CONFLICT, "候补分配事件载荷不合法，无法恢复");
+        }
+
+        LocalDateTime now = LocalDateTime.ofInstant(clock.instant().truncatedTo(ChronoUnit.MILLIS), ZoneOffset.UTC);
+        var audit = new OutboxEventRetryLog();
+        audit.setId(requestKey);
+        audit.setEventId(eventKey);
+        audit.setOperatorId(operatorId);
+        audit.setReason(reason);
+        audit.setAction(action);
+        audit.setPreviousRetryCount(archive.archivedCount());
+        audit.setPreviousError("failureCode=%s, exceptionType=%s, brokerReason=%s".formatted(
+                Objects.toString(archive.failureCode(), "UNKNOWN"),
+                Objects.toString(archive.exceptionType(), "-"),
+                Objects.toString(archive.brokerReason(), "UNKNOWN")));
+        audit.setCreatedAt(now);
+        try {
+            if (retryLogMapper.insert(audit) != 1) {
+                throw new IllegalStateException("消费死信恢复审计保存失败");
+            }
+        } catch (DuplicateKeyException duplicate) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该请求ID已被其他重试操作使用", duplicate);
+        }
+
+        allocationService.allocateOne(sessionId);
+        if (eventMapper.markDone(eventKey, now) != 1) {
+            throw new IllegalStateException("候补分配事件完成状态写入失败");
+        }
     }
 
     // 从信息中获取消息ID

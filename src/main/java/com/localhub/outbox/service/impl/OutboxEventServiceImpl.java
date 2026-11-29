@@ -35,7 +35,11 @@ public class OutboxEventServiceImpl implements OutboxEventService {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void recordReservationConfirmed(Long userId, Long orderId, String activityTitle) {
-        LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+        if (userId == null || userId <= 0 || orderId == null || orderId <= 0
+                || activityTitle == null || activityTitle.isBlank()) {
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, "预约通知事件参数不合法");
+        }
+        LocalDateTime now = LocalDateTime.ofInstant(clock.instant().truncatedTo(ChronoUnit.MILLIS), ZoneOffset.UTC);
 
         OutboxEvent event = new OutboxEvent();
         event.setId(UUID.randomUUID().toString());
@@ -220,11 +224,7 @@ public class OutboxEventServiceImpl implements OutboxEventService {
 
         Long sessionId = null;
         if (event.getEventType() == OutboxEventType.WAITLIST_CAPACITY_AVAILABLE) {
-            // MySQL 保存合法 JSON。诊断时只提取可用的场次号，保留正文结构异常的事件元数据。
-            var session = jsonMapper.readTree(event.getPayload()).path("sessionId");
-            if (session.isIntegralNumber() && session.canConvertToLong() && session.longValue() > 0) {
-                sessionId = session.longValue();
-            }
+            sessionId = WaitlistCapacityAvailablePayload.parseSessionIdOrNull(jsonMapper, event.getPayload());
         }
         return new AdminOutboxEventDetailResponse(
                 event.getId(), event.getEventType(), event.getDedupKey(), sessionId,

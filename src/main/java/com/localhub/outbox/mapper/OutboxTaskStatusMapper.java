@@ -52,6 +52,7 @@ public interface OutboxTaskStatusMapper {
             FROM outbox_event
             WHERE publish_status IN ('READY', 'PUBLISHING', 'DEAD')
               AND event_type = 'WAITLIST_CAPACITY_AVAILABLE'
+              AND status = 'PENDING'
             ) active_events
             """)
     Snapshot selectPublicationStatus(@Param("now") LocalDateTime now,

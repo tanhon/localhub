@@ -961,7 +961,7 @@ html[data-theme="paper"] .am-md table { font-family: var(--font-sans); }
 </tr>
 <tr>
 <td>Pattern</td>
-<td><code>^localhub[.]waitlist[.]allocate$</code></td>
+<td><code>^localhub[.]waitlist[.]allocate([.][1-9][0-9]*)?$</code></td>
 </tr>
 <tr>
 <td>Apply to</td>
@@ -972,7 +972,7 @@ html[data-theme="paper"] .am-md table { font-family: var(--font-sans); }
 <td><code>0</code></td>
 </tr>
 </tbody></table></div>
-<p>这个表达式只匹配候补主队列，不匹配死信队列。在 <code>Definition</code> 逐项填写下表。数字项选择数字类型。</p>
+<p>这个表达式匹配无后缀的主队列和 <code>.1</code>、<code>.2</code> 等主分片，排除 <code>.dlq</code> 死信队列。在 <code>Definition</code> 逐项填写下表。数字项选择数字类型。</p>
 <div class="am-table-wrap"><table>
 <thead>
 <tr>
@@ -1286,11 +1286,11 @@ public Declarables waitlistAllocationDeadLetterTopology() {
 |---|---|
 | Virtual host | `/` |
 | Name | `localhub-waitlist-allocation-recovery` |
-| Pattern | `^localhub[.]waitlist[.]allocate$` |
+| Pattern | `^localhub[.]waitlist[.]allocate([.][1-9][0-9]*)?$` |
 | Apply to | `Quorum queues` |
 | Priority | `0` |
 
-这个表达式只匹配候补主队列，不匹配死信队列。在 `Definition` 逐项填写下表。数字项选择数字类型。
+这个表达式匹配无后缀的主队列和 `.1`、`.2` 等主分片，排除 `.dlq` 死信队列。在 `Definition` 逐项填写下表。数字项选择数字类型。
 
 | 键 | 值 | 作用 |
 |---|---|---|

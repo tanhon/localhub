@@ -150,26 +150,19 @@ public class OutboxPublicationJob {
 		}
 
 		OutboxPublicationClaim claim = result.orElseThrow();
+		Long sessionId = WaitlistCapacityAvailablePayload.parseSessionIdOrNull(json, claim.payloadJson());
+		if (sessionId == null) {
+			if (!publication.recordInvalidPayload(claim)) {
+				log.debug("本次领取已不能登记正文错误，eventId = {}", claim.eventId());
+			}
+			return;
+		}
 
 		try {
-			WaitlistCapacityAvailablePayload payload = json.readValue(
-					claim.payloadJson(),
-					WaitlistCapacityAvailablePayload.class
-			);
-
-			if (payload == null) {
-				throw new IllegalArgumentException("候补分配事件缺少正文");
-			}
-
 			// 发送并等待确认
-			publisher.publish(
-					new WaitlistAllocationMessage(
-							claim.eventId(),
-							payload.sessionId()
-					)
-			);
+			publisher.publish(new WaitlistAllocationMessage(claim.eventId(), sessionId));
 		} catch (RuntimeException failure) {
-			// 只有构造或发送异常才进入发布退避
+			// 发送异常进入发布退避
 			if (!publication.recordPublishFailure(claim, failure)) {
 				log.debug("本次领取已不能登记失败，eventId = {}", claim.eventId());
 			}

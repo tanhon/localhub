@@ -96,6 +96,7 @@ class OutboxEventRetryServiceTest {
                 () -> assertEquals(EVENT.toString(), saved.getEventId()),
                 () -> assertEquals(7L, saved.getOperatorId()),
                 () -> assertEquals("已排查", saved.getReason()),
+                () -> assertEquals(OutboxEventRetryAction.EVENT_RETRY, saved.getAction()),
                 () -> assertEquals(5, saved.getPreviousRetryCount()),
                 () -> assertEquals("IllegalStateException", saved.getPreviousError()),
                 () -> assertEquals(utc, saved.getCreatedAt()));
@@ -115,18 +116,31 @@ class OutboxEventRetryServiceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"event", "operator", "reason"})
+    @ValueSource(strings = {"event", "operator", "reason", "action"})
     void reusedRequestIdWithDifferentContent_shouldReturn409(String scenario) {
         var existing = existing();
         switch (scenario) {
             case "event" -> existing.setEventId(UUID.randomUUID().toString());
             case "operator" -> existing.setOperatorId(8L);
+            case "action" -> existing.setAction(OutboxEventRetryAction.PUBLICATION_RETRY);
             default -> existing.setReason("不同理由");
         }
         when(events.selectByIdForUpdate(EVENT.toString())).thenReturn(event());
         when(logs.selectById(REQUEST.toString())).thenReturn(existing);
         assertCode(ErrorCode.CONFLICT, () -> service.retryDeadEvent(7L, EVENT, request()));
         verify(events, never()).restoreDeadForRetry(anyString(), any());
+        verify(logs, never()).insert(any(OutboxEventRetryLog.class));
+    }
+
+    @Test
+    void publicationRetryDoesNotReplayARecoveryRequest() {
+        var existing = existing();
+        existing.setAction(OutboxEventRetryAction.DEAD_LETTER_RECOVERY);
+        when(events.selectPublicationForUpdate(EVENT.toString())).thenReturn(event());
+        when(logs.selectById(REQUEST.toString())).thenReturn(existing);
+
+        assertCode(ErrorCode.CONFLICT, () -> service.retryDeadPublication(7L, EVENT, request()));
+        verify(events, never()).restoreDeadPublication(anyString(), any());
         verify(logs, never()).insert(any(OutboxEventRetryLog.class));
     }
 
@@ -183,6 +197,7 @@ class OutboxEventRetryServiceTest {
         log.setEventId(EVENT.toString());
         log.setOperatorId(7L);
         log.setReason("已排查");
+        log.setAction(OutboxEventRetryAction.EVENT_RETRY);
         return log;
     }
 

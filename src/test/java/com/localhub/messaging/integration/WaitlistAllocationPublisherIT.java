@@ -138,8 +138,7 @@ class WaitlistAllocationPublisherIT {
         event.setEventType(type);
         event.setDedupKey("PUBLICATION_JOB_IT:" + event.getId());
         event.setPayload("{\"sessionId\":100}");
-        // 不让其他实例的旧通知任务处理本测试行
-        event.setStatus(OutboxEventStatus.DONE);
+        event.setStatus(OutboxEventStatus.PENDING);
         event.setRetryCount(0);
         event.setNextRetryAt(now);
         event.setCreatedAt(now);

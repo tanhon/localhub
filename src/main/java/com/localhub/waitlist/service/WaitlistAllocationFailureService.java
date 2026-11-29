@@ -1,6 +1,7 @@
 package com.localhub.waitlist.service;
 
 import com.localhub.common.response.PageResponse;
+import com.localhub.outbox.dto.RetryOutboxEventRequest;
 import com.localhub.waitlist.domain.WaitlistAllocationFailureCode;
 import com.localhub.waitlist.dto.AdminWaitlistFailureQuery;
 import com.localhub.waitlist.dto.AdminWaitlistFailureResponse;
@@ -8,7 +9,7 @@ import org.springframework.amqp.core.Message;
 
 import java.util.UUID;
 
-/** 候补分配失败原因的记录、死信归档与查询入口 */
+/** 候补分配失败原因的记录、死信归档、查询和人工复核入口。 */
 public interface WaitlistAllocationFailureService {
 
     /**
@@ -41,4 +42,7 @@ public interface WaitlistAllocationFailureService {
      * @return 按首次归档时间倒序排列的失败记录
      */
     PageResponse<AdminWaitlistFailureResponse> listArchived(AdminWaitlistFailureQuery query);
+
+    /** 复核已归档的消费死信，审计与候补处理在同一事务提交。 */
+    void recoverDeadLetteredEvent(Long operatorId, UUID eventId, RetryOutboxEventRequest request);
 }

@@ -3,6 +3,7 @@ package com.localhub.outbox.service.impl;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
 import com.localhub.outbox.domain.OutboxEvent;
+import com.localhub.outbox.domain.OutboxEventRetryAction;
 import com.localhub.outbox.domain.OutboxEventRetryLog;
 import com.localhub.outbox.domain.OutboxEventStatus;
 import com.localhub.outbox.domain.OutboxPublishStatus;
@@ -44,7 +45,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
     @Override
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void retryDeadEvent(Long operatorId, UUID eventId, RetryOutboxEventRequest request) {
-        retry(operatorId, eventId, request, false);
+        retry(operatorId, eventId, request, OutboxEventRetryAction.EVENT_RETRY);
     }
 
     /** {@inheritDoc} */
@@ -55,7 +56,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
             UUID eventId,
             RetryOutboxEventRequest request
     ) {
-        retry(operatorId, eventId, request, true);
+        retry(operatorId, eventId, request, OutboxEventRetryAction.PUBLICATION_RETRY);
     }
 
     /** 两种入口复用请求去重和审计，事件类型决定读取和恢复哪一组状态 */
@@ -63,7 +64,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
             Long operatorId,
             UUID eventId,
             RetryOutboxEventRequest request,
-            boolean publication
+            OutboxEventRetryAction action
     ) {
         if (operatorId == null || operatorId <= 0L) {
             throw new BusinessException(
@@ -88,6 +89,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
         String eventKey = eventId.toString();
         String requestKey = request.requestId().toString();
         String reason = request.reason();
+        boolean publication = action == OutboxEventRetryAction.PUBLICATION_RETRY;
 
         // 按各自的事件类型加锁，通知重试与发布重发不能互相越过边界
         OutboxEvent event = publication
@@ -105,12 +107,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
         OutboxEventRetryLog existing = retryLogMapper.selectById(requestKey);
 
         if (existing != null) {
-            boolean sameRequest =
-                    eventKey.equals(existing.getEventId())
-                            && operatorId.equals(existing.getOperatorId())
-                            && reason.equals(existing.getReason());
-
-            if (!sameRequest) {
+            if (!existing.matches(action, eventKey, operatorId, reason)) {
                 throw new BusinessException(
                         ErrorCode.CONFLICT,
                         "该请求ID已被其他重试操作使用"
@@ -122,6 +119,9 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
         }
 
         // 只有新的请求才需要检查是否允许开启一轮尝试
+        if (publication && event.getStatus() == OutboxEventStatus.DONE) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该事件已完成业务处理，无需人工重发");
+        }
         boolean dead = publication
                 ? event.getPublishStatus() == OutboxPublishStatus.DEAD
                 : event.getStatus() == OutboxEventStatus.DEAD;
@@ -143,6 +143,7 @@ public class OutboxEventRetryServiceImpl implements OutboxEventRetryService {
         retryLog.setEventId(eventKey);
         retryLog.setOperatorId(operatorId);
         retryLog.setReason(reason);
+        retryLog.setAction(action);
         // 发布次数统计领取；通知次数统计失败，审计存的是对应入口恢复前的值
         retryLog.setPreviousRetryCount(publication
                 ? Math.toIntExact(event.getPublishAttemptCount())

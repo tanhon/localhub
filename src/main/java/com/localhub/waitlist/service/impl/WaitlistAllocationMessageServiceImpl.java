@@ -67,19 +67,15 @@ public class WaitlistAllocationMessageServiceImpl implements WaitlistAllocationM
 			);
 		}
 
-		var payload = jsonMapper.readValue(
-				event.getPayload(),
-				WaitlistCapacityAvailablePayload.class
-		);
-
-		if (payload == null
-				|| payload.sessionId() == null
-				|| payload.sessionId() <= 0
-		) {
-			throw new IllegalStateException("候补分配事件缺少合法场次");
+		Long storedSessionId = WaitlistCapacityAvailablePayload.parseSessionIdOrNull(jsonMapper, event.getPayload());
+		if (storedSessionId == null) {
+			throw new InvalidWaitlistAllocationMessageException(
+					WaitlistAllocationFailureCode.INVALID_EVENT_PAYLOAD,
+					"候补分配事件缺少合法场次"
+			);
 		}
 
-		if (!sessionId.equals(payload.sessionId())) {
+		if (!sessionId.equals(storedSessionId)) {
 			throw new InvalidWaitlistAllocationMessageException(
 					WaitlistAllocationFailureCode.SESSION_MISMATCH,
 					"消息场次与原事件不一致"
@@ -92,11 +88,14 @@ public class WaitlistAllocationMessageServiceImpl implements WaitlistAllocationM
 		}
 
 		if (event.getStatus() != OutboxEventStatus.PENDING) {
-			throw new IllegalStateException("候补分配事件不处于待处理状态");
+			throw new InvalidWaitlistAllocationMessageException(
+					WaitlistAllocationFailureCode.INVALID_EVENT_STATUS,
+					"候补分配事件不处于待处理状态"
+			);
 		}
 
 		// 触发一次分配，返回false也表示该信号已检查
-		allocationService.allocateOne(payload.sessionId());
+		allocationService.allocateOne(storedSessionId);
 		LocalDateTime now = LocalDateTime.ofInstant(
 				clock.instant().truncatedTo(ChronoUnit.MILLIS),
 				ZoneOffset.UTC

@@ -5,6 +5,7 @@ import com.localhub.outbox.domain.OutboxEvent;
 import com.localhub.outbox.domain.OutboxEventStatus;
 import com.localhub.outbox.domain.OutboxEventType;
 import com.localhub.outbox.domain.OutboxProcessingClaim;
+import com.localhub.outbox.domain.OutboxPublicationClaim;
 import com.localhub.outbox.domain.OutboxPublishStatus;
 import org.apache.ibatis.annotations.*;
 
@@ -252,6 +253,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
 				id
 			FROM outbox_event
 			WHERE event_type = #{eventType}
+				AND status = 'PENDING'
 				AND (
 					(publish_status = 'READY' AND next_publish_at <= #{now})
 					OR
@@ -272,6 +274,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
 			SELECT COUNT(*)
 			FROM outbox_event
 			WHERE event_type = 'WAITLIST_CAPACITY_AVAILABLE'
+			    AND status = 'PENDING'
 			    AND publish_status = #{publishStatus}
 			""")
 	long countPublicationsForAdmin(@Param("publishStatus") OutboxPublishStatus publishStatus);
@@ -288,6 +291,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
 			    updated_at AS updatedAt
 			FROM outbox_event
 			WHERE event_type = 'WAITLIST_CAPACITY_AVAILABLE'
+			    AND status = 'PENDING'
 			    AND publish_status = #{publishStatus}
 			ORDER BY updated_at DESC, id DESC
 			LIMIT #{offset}, #{limit}
@@ -328,6 +332,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
 			    updated_at = #{now}
 			WHERE id = #{eventId}
 			    AND event_type = 'WAITLIST_CAPACITY_AVAILABLE'
+			    AND status = 'PENDING'
 			    AND publish_status = 'DEAD'
 			""")
 	int restoreDeadPublication(
@@ -355,6 +360,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
             updated_at = #{now}
         WHERE id = #{eventId}
           AND event_type = #{eventType}
+          AND status = 'PENDING'
           AND (
               (publish_status = 'READY' AND next_publish_at <= #{now})
               OR
@@ -416,6 +422,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
             updated_at = #{now}
         WHERE id = #{eventId}
           AND event_type = #{eventType}
+          AND status = 'PENDING'
           AND publish_status = 'PUBLISHING'
           AND publish_attempt_id = #{attemptId}
         """)
@@ -429,6 +436,23 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
 			@Param("now") LocalDateTime now
 	);
 
+	/** 关闭当前领取的坏载荷，不再调度发布。 */
+	@Update("""
+        UPDATE outbox_event
+        SET publish_status = 'DEAD',
+            next_publish_at = NULL,
+            publish_attempt_id = NULL,
+            publish_lease_until = NULL,
+            publish_last_error = 'InvalidWaitlistCapacityPayload',
+            updated_at = #{now}
+        WHERE id = #{claim.eventId}
+          AND event_type = #{claim.eventType}
+          AND status = 'PENDING'
+          AND publish_status = 'PUBLISHING'
+          AND publish_attempt_id = #{claim.attemptId}
+        """)
+	int markPublishDead(@Param("claim") OutboxPublicationClaim claim, @Param("now") LocalDateTime now);
+
 	/** 将已经到期且次数耗尽的事件转为DEAD，不抢占仍有效的领取 */
 	@Update("""
         UPDATE outbox_event
@@ -440,6 +464,7 @@ public interface OutboxEventMapper extends BaseMapper<OutboxEvent> {
             updated_at = #{now}
         WHERE id = #{eventId}
           AND event_type = #{eventType}
+          AND status = 'PENDING'
           AND publish_attempt_count >= #{maxAttempts}
           AND (
               (publish_status = 'READY' AND next_publish_at <= #{now})

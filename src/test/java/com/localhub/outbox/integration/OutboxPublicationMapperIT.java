@@ -61,6 +61,9 @@ class OutboxPublicationMapperIT {
         fixture(TYPE, OutboxPublishStatus.PUBLISHING, null, NOW.plusSeconds(10), NOW);
         fixture(TYPE, OutboxPublishStatus.CONFIRMED, null, null, NOW);
         fixture(TYPE, OutboxPublishStatus.DEAD, null, null, NOW);
+        var done = ready(NOW.minusSeconds(40), NOW);
+        assertEquals(1, events.markDone(done.getId(), NOW));
+        assertEquals(0, claim(done.getId(), uuid()));
         fixture(OutboxEventType.WAITLIST_SUCCESS, null, null, null, NOW);
         fixture(OutboxEventType.ACTIVITY_CHANGED, OutboxPublishStatus.READY,
                 NOW.minusSeconds(30), null, NOW);
@@ -146,6 +149,7 @@ class OutboxPublicationMapperIT {
     void confirmationShouldKeepBusinessStateUnchangedAndRequireCurrentAttempt() {
         OutboxEvent event = fixture(TYPE, OutboxPublishStatus.PUBLISHING, null, NOW.minusSeconds(1), NOW);
         String attempt = event.getPublishAttemptId();
+        assertEquals(1, events.markDone(event.getId(), NOW.minusDays(1)));
         assertEquals(0, events.markPublishConfirmed(event.getId(), OutboxEventType.WAITLIST_SUCCESS, attempt, NOW));
 
         // 到期只开放接手；还没有发生接手时，原标识仍可登记结果
@@ -157,8 +161,8 @@ class OutboxPublicationMapperIT {
         assertNull(saved.getPublishAttemptId());
         assertNull(saved.getPublishLeaseUntil());
         assertNull(saved.getPublishLastError());
-        assertEquals(event.getStatus(), saved.getStatus());
-        assertEquals(event.getProcessedAt(), saved.getProcessedAt());
+        assertEquals(OutboxEventStatus.DONE, saved.getStatus());
+        assertEquals(NOW.minusDays(1), saved.getProcessedAt());
         assertEquals(event.getRetryCount(), saved.getRetryCount());
         assertEquals(event.getNextRetryAt(), saved.getNextRetryAt());
     }
@@ -227,10 +231,8 @@ class OutboxPublicationMapperIT {
         event.setEventType(type);
         event.setDedupKey("PUBLICATION_IT:" + event.getId());
         event.setPayload("{\"sessionId\":100}");
-        // 避开正在运行的旧通知扫描，同时验证发布状态不会覆盖已有业务结果
-        event.setStatus(OutboxEventStatus.DONE);
+        event.setStatus(OutboxEventStatus.PENDING);
         event.setRetryCount(2);
-        event.setProcessedAt(NOW.minusDays(1));
         event.setNextRetryAt(notificationRetryAt);
         event.setCreatedAt(NOW.minusDays(1));
         event.setUpdatedAt(NOW.minusDays(1));

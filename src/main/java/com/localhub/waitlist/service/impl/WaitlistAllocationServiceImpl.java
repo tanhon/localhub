@@ -12,6 +12,7 @@ import com.localhub.outbox.service.OutboxEventService;
 import com.localhub.reservation.domain.ReservationOrder;
 import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.mapper.ReservationOrderMapper;
+import com.localhub.user.mapper.AppUserMapper;
 import com.localhub.waitlist.domain.WaitlistEntry;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
 import com.localhub.waitlist.service.WaitlistAllocationService;
@@ -28,10 +29,13 @@ import java.time.LocalDateTime;
 @Service
 public class WaitlistAllocationServiceImpl implements WaitlistAllocationService {
 
+    private static final int MAX_INVALID_HEADS = 20;
+
     private final ActivitySessionMapper activitySessionMapper;
     private final ActivityMapper activityMapper;
     private final WaitlistEntryMapper waitlistEntryMapper;
     private final ReservationOrderMapper reservationOrderMapper;
+    private final AppUserMapper users;
     private final OutboxEventService outboxEventService;
     private final Clock clock;
 
@@ -40,6 +44,7 @@ public class WaitlistAllocationServiceImpl implements WaitlistAllocationService 
             ActivityMapper activityMapper,
             WaitlistEntryMapper waitlistEntryMapper,
             ReservationOrderMapper reservationOrderMapper,
+            AppUserMapper users,
             OutboxEventService outboxEventService,
             Clock clock
     ) {
@@ -47,6 +52,7 @@ public class WaitlistAllocationServiceImpl implements WaitlistAllocationService 
         this.activityMapper = activityMapper;
         this.waitlistEntryMapper = waitlistEntryMapper;
         this.reservationOrderMapper = reservationOrderMapper;
+        this.users = users;
         this.outboxEventService = outboxEventService;
         this.clock = clock;
     }
@@ -91,37 +97,36 @@ public class WaitlistAllocationServiceImpl implements WaitlistAllocationService 
             return false;
         }
 
-        // 在持有场次锁的情况下取得候补队首
-        WaitlistEntry entry = waitlistEntryMapper
-                .selectFirstWaitingForUpdate(sessionId);
-
-        if (entry == null) {
-            return false;
+        for (int skipped = 0; skipped < MAX_INVALID_HEADS; skipped++) {
+            if (!isBookingOpen(session, LocalDateTime.now(clock))) {
+                return false;
+            }
+            WaitlistEntry entry = waitlistEntryMapper.selectFirstWaitingForUpdate(sessionId);
+            if (entry == null) {
+                return false;
+            }
+            Long userId = entry.getUserId();
+            if (users.selectEnabledAuthVersionForShare(userId) == null) {
+                waitlistEntryMapper.markFailed(entry.getId(), sessionId, "账号已禁用，无法候补转正", LocalDateTime.now(clock));
+                continue;
+            }
+            if (reservationOrderMapper.countConfirmedByUserIdAndSessionId(userId, sessionId) > 0) {
+                waitlistEntryMapper.markFailed(entry.getId(), sessionId, "已有有效预约，候补自动终止", LocalDateTime.now(clock));
+                continue;
+            }
+            LocalDateTime now = LocalDateTime.now(clock);
+            return isBookingOpen(session, now) && promote(activity, sessionId, entry, now);
         }
+        return false;
+    }
 
-        // 防御性检查，避免预约订单重复
-        long confirmedCount = reservationOrderMapper
-                .countConfirmedByUserIdAndSessionId(
-                entry.getUserId(),
-                sessionId
-        );
+    private boolean isBookingOpen(ActivitySession session, LocalDateTime now) {
+        return !now.isBefore(session.getBookingStartTime())
+                && now.isBefore(session.getBookingEndTime())
+                && now.isBefore(session.getStartTime());
+    }
 
-        if (confirmedCount > 0) {
-            throw new BusinessException(
-                    ErrorCode.CONFLICT,
-                    "候补用户已有有效预约"
-            );
-        }
-
-        // 等锁和查询需要耗时，分配名额前再次读取当前时间
-        LocalDateTime now = LocalDateTime.now(clock);
-
-        if (now.isBefore(session.getBookingStartTime())
-                || !now.isBefore(session.getBookingEndTime())
-                || session.getStartTime().isBefore(now)) {
-            return false;
-        }
-
+    private boolean promote(Activity activity, Long sessionId, WaitlistEntry entry, LocalDateTime now) {
         // 只有仍可预约且有名额时才扣减容量
         int deductedRows = activitySessionMapper
                 .decrementRemainingCapacity(

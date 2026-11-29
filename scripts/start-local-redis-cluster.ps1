@@ -1,14 +1,22 @@
 ﻿param(
     [ValidateRange(1024, 55533)]
     [int] $FirstPort = 7001,
-    [string] $DataDirectory = (Join-Path $env:LOCALAPPDATA 'LocalHub/redis-cluster')
+    [string] $DataDirectory = (Join-Path $env:LOCALAPPDATA 'LocalHub/redis-cluster'),
+    [ValidateSet(0, 1)]
+    [int] $Replicas = 0,
+    [switch] $AllowReplicaFailover
 )
 
 $ErrorActionPreference = 'Stop'
+$lastPort = $FirstPort + 3 * (1 + $Replicas) - 1
+if ($lastPort + 10000 -gt 65535) {
+    throw '三主三从时 FirstPort 不能大于 55530。'
+}
 $server = (Get-Command redis-server.exe).Source
 $client = (Get-Command redis-cli.exe).Source
-$ports = @($FirstPort, ($FirstPort + 1), ($FirstPort + 2))
+$ports = @($FirstPort..$lastPort)
 $busPorts = $ports | ForEach-Object { $_ + 10000 }
+$noFailover = if ($AllowReplicaFailover) { 'no' } else { 'yes' }
 $addresses = $ports | ForEach-Object { "127.0.0.1:$_" }
 $dataPath = [IO.Path]::GetFullPath($DataDirectory)
 $processes = @{}
@@ -36,7 +44,7 @@ try {
             '--cluster-enabled', 'yes', '--cluster-config-file', ('"{0}"' -f $nodeConfig),
             '--cluster-announce-ip', '127.0.0.1', '--cluster-node-timeout', '3000',
             '--cluster-require-full-coverage', 'yes', '--cluster-allow-reads-when-down', 'no',
-            '--cluster-replica-no-failover', 'yes',
+            '--cluster-replica-no-failover', $noFailover,
             '--appendonly', 'yes', '--appendfsync', 'always', '--maxmemory-policy', 'noeviction'
         )
         $processes[$port] = Start-Process -FilePath $server -ArgumentList $arguments -WindowStyle Hidden -PassThru
@@ -54,7 +62,7 @@ try {
     }
 
     if ($existingNodes.Count -eq 0) {
-        & $client --cluster create @addresses --cluster-replicas 0 --cluster-yes
+        & $client --cluster create @addresses --cluster-replicas $Replicas --cluster-yes
         if ($LASTEXITCODE -ne 0) { throw 'Redis Cluster 建立失败。' }
     }
 

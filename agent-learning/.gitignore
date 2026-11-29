@@ -1,5 +1,0 @@
-.env.accounts
-activity_conversations.sqlite3
-activity_conversations.sqlite3-*
-owned_activity_conversations.sqlite3
-owned_activity_conversations.sqlite3-*

@@ -2,6 +2,18 @@
 
 基于 Spring Boot 4 与 Java 21 的城市活动预约后端服务。系统以 MySQL 作为业务数据的权威来源，使用 Redis Cluster 承载 JWT 撤销、公开读缓存和热点预约预占，使用 RabbitMQ 投递普通候补分配信号，使用 RabbitMQ Stream 顺序受理热点场次命令。
 
+## 技术栈
+
+| 分类 | 技术选型 |
+| --- | --- |
+| 核心框架 | Java 21、Spring Boot 4.1.1（Web MVC、Validation、Actuator） |
+| 认证与安全 | Spring Security、OAuth2 Resource Server、HS256 JWT、BCrypt |
+| 数据持久层 | MySQL、MyBatis-Plus 3.5.17 |
+| 缓存与原子控制 | Redis 8 Cluster、Spring Data Redis（Lettuce）、Lua 脚本 |
+| 异步消息与流 | RabbitMQ 4.x（Spring AMQP）、RabbitMQ Stream（`stream-client` 1.13.1） |
+| 测试与构建 | Maven、JUnit 5、Mockito、MockMvc |
+| Agent 扩展服务 | Python 3.12+、FastAPI、LangGraph、Qdrant（`agent-service/`） |
+
 ## 核心功能
 
 - **活动与场次管理**：支持分类、场馆、活动和场次的全生命周期管理；已发布活动发生名称、场馆、时间或地点变更时，记录不可变变更快照并异步通知参与用户。
@@ -62,8 +74,7 @@ localhub/
 │   ├── db/mysql/schema.sql   # 完整表结构、索引、约束与触发器
 │   ├── lua/                  # 缓存失效与热点预约 Lua 脚本
 │   └── mapper/               # MyBatis XML 映射
-├── scripts/              # Redis Cluster 启动脚本、热点压测与隔离验收脚本
-├── docs/                 # 架构设计、实测记录与源码导读
+├── scripts/              # Redis Cluster 启动脚本与热点预约隔离验收脚本
 └── agent-service/        # 独立 Python BFF/Agent 扩展目录（与 Java 核心服务解耦）
 ```
 
@@ -175,10 +186,3 @@ mvn "-Dtest=OutboxIT,WaitlistAllocationIT" test
 mvn "-Dtest=ReservationCapacityEventIT,WaitlistAllocationListenerIT" test
 mvn "-Dtest=LogoutIT,ActivityCategoryCacheIT" "-Dlocalhub.test.redis.isolated=true" test
 ```
-
-## 延伸文档
-
-- [热点预约源码导读](docs/explainers/markdown/hotreservation-code-guide.md) · [热点预约调参实测](docs/explainers/markdown/hot-reservation-load-tuning.md)
-- [Redis 副本接管与业务恢复实测](docs/explainers/markdown/redis-failover-business-recovery.md) · [JWT 撤销存储设计](docs/explainers/markdown/jwt-revocation-redis.md)
-- [RabbitMQ 死信配置与归档](docs/explainers/markdown/waitlist-consumer-dead-letter.md) · [Outbox 发布并发实测](docs/explainers/markdown/outbox-publication-worker-pool.md)
-- [锁与事务治理](docs/12-locking-and-transactions.md) · [接口演示步骤](docs/07-mvp-demo.md) · [后续待办](docs/backlog.md)

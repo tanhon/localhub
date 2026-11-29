@@ -18,5 +18,9 @@ __pycache__/
 .env.accounts
 application-secret.yml
 
+# 个人学习文档与练习目录
+docs/
+agent-learning/
+
 # 其他
 AGENTS.md

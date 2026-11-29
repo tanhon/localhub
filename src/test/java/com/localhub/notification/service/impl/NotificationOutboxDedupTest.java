@@ -1,6 +1,5 @@
 package com.localhub.notification.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.notification.domain.Notification;
 import com.localhub.notification.mapper.NotificationMapper;
@@ -25,11 +24,11 @@ class NotificationOutboxDedupTest {
         existing.setIsRead(1);
         LocalDateTime readAt = LocalDateTime.of(2026, 10, 31, 1, 0);
         existing.setReadAt(readAt);
-        when(mapper.selectOne(any(Wrapper.class))).thenReturn(existing);
+        when(mapper.selectOne(any())).thenReturn(existing);
         service.createWaitlistSuccess(7L, 300L, 9001L, "活动名称已变更");
         assertEquals(1, existing.getIsRead());
         assertEquals(readAt, existing.getReadAt());
-        verify(mapper).selectOne(any(Wrapper.class));
+        verify(mapper).selectOne(any());
         verifyNoMoreInteractions(mapper);
     }
 
@@ -43,7 +42,7 @@ class NotificationOutboxDedupTest {
             case "bizType" -> existing.setBizType("ACTIVITY");
             case "type" -> existing.setType("OTHER");
         }
-        when(mapper.selectOne(any(Wrapper.class))).thenReturn(existing);
+        when(mapper.selectOne(any())).thenReturn(existing);
         assertThrows(BusinessException.class, () -> service.createWaitlistSuccess(7L, 300L, 9001L, "活动"));
         verify(mapper, never()).insert(any(Notification.class));
     }

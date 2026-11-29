@@ -1296,7 +1296,7 @@ class ActivitySessionServiceImplTest {
     @DisplayName("查询活动场次时转换为管理端响应")
     void listSessionsForAdmin_shouldReturnResponses_whenActivityExists() {
         when(activityMapper.selectById(10L)).thenReturn(activity(ActivityStatus.DRAFT));
-        when(activitySessionMapper.selectList(any(Wrapper.class)))
+        when(activitySessionMapper.selectList(any()))
                 .thenReturn(List.of(
                         session(100L),
                         session(101L)

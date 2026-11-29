@@ -87,7 +87,9 @@ class TokenRevocationServiceImplTest {
     @Test
     void isRevoked_shouldDistinguishPresentAndMissingRecord() {
         when(redis.opsForValue()).thenReturn(values);
-        when(values.multiGet(LOOKUP_KEYS)).thenReturn(Arrays.asList("1", null), List.of("1", "1"));
+        when(values.multiGet(LOOKUP_KEYS))
+                .thenReturn(Arrays.asList("1", null))
+                .thenReturn(List.of("1", "1"));
         assertFalse(service().isRevoked(JTI));
         assertTrue(service().isRevoked(JTI));
     }

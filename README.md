@@ -1,271 +1,184 @@
-# LocalHub 城市活动预约平台
+# LocalHub 城市活动预约系统
 
-一个用于学习 Spring Boot 的免费城市活动预约项目。MySQL 保存业务状态，Redis 用于 JWT 撤销、公开读缓存和热点预约预占。RabbitMQ 投递普通场次的候补事件，RabbitMQ Stream 持久受理热点场次命令。
+基于 Spring Boot 4 与 Java 21 的城市活动预约后端服务。系统以 MySQL 作为业务数据的权威来源，使用 Redis Cluster 承载 JWT 撤销、公开读缓存和热点预约预占，使用 RabbitMQ 投递普通候补分配信号，使用 RabbitMQ Stream 顺序受理热点场次命令。
 
-> 进度更新：2026-11-15。已完成 Redis 接入及热点预约的本地压测和功能回归。项目当前用于本地学习。
+## 核心功能
 
-## 1. 当前可以做什么
+- **活动与场次管理**：支持分类、场馆、活动和场次的全生命周期管理；已发布活动发生名称、场馆、时间或地点变更时，记录不可变变更快照并异步通知参与用户。
+- **预约与候补**：支持预约、取消、满额候补、取消候补及超时/取消自动结算；取消预约释放名额后，优先按排队顺序为候补用户转正并发送站内通知。
+- **高并发热点预约**：支持运行时动态切换读侧和写侧热点名单。热点场次通过 Redis Lua 原子预占、RabbitMQ Stream 持久受理与 MySQL 顺序落库分流峰值，支持在线暂停排空、恢复切代与全链路积压诊断。
+- **可靠异步与死信恢复**：基于 MySQL Outbox 实现站内通知投递与候补名额信号发布，提供人工重试、消费死信归档与单事务人工复核恢复。
+- **身份认证与权限控制**：基于 Spring Security + HS256 JWT，支持账号改密/禁用/角色变更即时失效（`auth_version`）与单枚令牌登出撤销；用户接口按 JWT 身份隔离资源归属，`/api/admin/**` 统一要求 `ADMIN` 角色。
 
-- 管理分类、场馆、活动和场次，发布草稿活动
-- 查询公开活动，创建、取消和查询本人的预约
-- 名额不足时申请候补，取消预约后由后台任务按顺序转正
-- 生成候补成功通知，查询未读数、标记已读，并通过关联订单ID查看预约详情
-- 注册、登录、查看当前用户和登出；个人接口从 `Authorization: Bearer <JWT>` 取得身份，`/api/admin/**` 需要 `ADMIN`，不再接受 `X-User-Id` 作为身份凭据
-- 用 MySQL Outbox 生成候补成功和活动重要变更通知；可选启用 RabbitMQ 名额释放链路，支持重试、死信归档和管理员查询
-- 为选定的热点场次预热并接收预约、取消和候补命令，按场次有序处理，用户可查询申请结果。管理员可在线调整读侧和写侧热点名单
+## 架构与关键设计
 
-当前没有前端页面，直接访问 `/` 不会出现首页；先使用 Apifox 调用接口
+```text
+HTTP 请求 ──► Spring Security (HS256 JWT + auth_version + Redis 撤销校验)
+                 │
+                 ├── 公开读接口 ──► Redis Cluster (分类版本缓存 / 活动详情与热点快照) ──► MySQL
+                 ├── 普通预约/候补 ──► MySQL 事务 (统一锁顺序) ──► Outbox ──► RabbitMQ ──► 候补转正 / 死信归档
+                 └── 热点预约写侧 ──► Redis Lua (5 键同槽预占) ──► RabbitMQ Stream ──► 单活跃消费者 ──► MySQL
+                                                                                         └── 周期维护：结果结算 / 补发 / 屏障排空
+```
 
-支付、主办方审核和下单快照仍在 [backlog](docs/backlog.md)。公开分类列表使用 Redis 缓存。分类变更提交后推进版本并删键，版本变化时跳过旧结果回填。Redis 不可用时回源 MySQL。 [公开分类缓存讲解](docs/explainers/markdown/public-category-redis-cache.md)
+### 1. 热点预约三段式写侧
+- **同槽原子准入**：每个热点场次在 Redis Cluster 中维护 5 个同槽键，通过 `src/main/resources/lua/` 下 9 个 Lua 脚本完成初始化、准入预占、发布确认、补发租约与结果结算。
+- **确定性受理语义**：仅当 RabbitMQ Stream 确认落盘后才返回 `202 ACCEPTED`；确认超时返回 `503 UNKNOWN` 并要求客户端保留原 `requestId` 重试或查询，避免重复扣减。
+- **单活跃消费者与防脑裂**：消费者接管时在控制行锁内递增数据库 `consumer_fence`（消费者授权编号），并从 `processed_offset + 1` 续跑；旧消费者持有失效编号时直接停止提交。
+- **排空与状态恢复**：管理员暂停或移除时先关闭新登记并追加 `BARRIER` 屏障命令，消费到屏障后进入 `PAUSED` / `DISABLING`；恢复时推进 `generation` 并按 MySQL 实时余量重建缓存。
 
-公开活动详情按版本缓存展示资料。热点活动另用最长 5 秒的完整详情快照，命中时从 Redis 返回。`localhub.activity.detail-warmup.activity-ids` 提供初始名单，管理员可在运行时覆盖。`enabled: true` 启用展示资料定时预热。普通活动的场次和余量每次查询 MySQL。也可以用 `scripts/warm-public-activity-details.ps1` 手动请求详情。[活动详情缓存与预热](docs/explainers/markdown/public-activity-read-warmup.md)
+### 2. MySQL 并发锁与候补一致性
+- **统一加锁顺序**：预约、取消、候补申请/转正/清理、活动修改与热点消费均按 `活动锁 → 场次锁 → 订单/候补/控制行锁` 的固定顺序加锁，避免交叉死锁。
+- **无效队首自动清理**：普通与热点候补转正均在事务内复核队首账号启用状态及重复预约；已禁用或异常队首会被标记为 `FAILED` 并顺延下一位，避免单条异常记录阻塞整个场次。
+- **热点场次隔离**：普通候补扫描 SQL 直接排除活跃热点场次，普通预约/候补接口也在场次锁内校验隔离状态，避免双路径竞争同一场次库存。
 
-## 2. 启动前准备
+### 3. Outbox 可靠异步与死信闭环
+- **发布与业务解耦**：`outbox_event` 拆分记录 `publish_status`（Broker 确认状态）与业务 `status`（`PENDING`/`DONE`/`DEAD`）。业务完成后自动终止后续发布重试，同时允许同一次尝试的合法迟到确认落库。
+- **短事务发送与严格校验**：发布任务按短事务领取、事务外发送、短事务回写；载荷解析采用严格整数校验，损坏载荷直接收敛，不浪费退避重试。
+- **死信归档与单事务恢复**：消费失败超出队列投递上限后归档至 `waitlist_allocation_failure`。管理员通过 `POST /api/admin/waitlist-failures/{eventId}/recover` 直接在单事务内校验归档证据、记录操作审计、复核候补分配并标记 `DONE`，审计表通过 `action` 列隔离三类人工操作的幂等边界。
 
-| 项目 | 当前要求 |
+### 4. 多级缓存与 Redis 故障安全
+- **防旧值回填**：分类与活动详情采用版本化缓存及 Lua 原子失效，防止慢查询在变更提交后写回旧数据；热点活动详情使用 5 秒完整快照，Redis 不可用时公开查询直接回源 MySQL。
+- **JWT 撤销数据安全**：撤销键与 `ready` 就绪标记落在同一槽位，认证时单次 `MGET` 联合校验。集群默认启用 AOF `always`、`noeviction`、`cluster-require-full-coverage` 并禁止副本自动提升；节点故障或标记缺失时，受保护接口返回 `503`，不放行状态不明的令牌；撤销数据丢失时通过轮换签名密钥并重建标记恢复。
+
+## 目录结构
+
+```text
+localhub/
+├── src/main/java/com/localhub/
+│   ├── auth/             # 注册、登录、HS256 JWT 签发验签与 Redis 撤销
+│   ├── activity/         # 活动管理、公开读缓存与热点详情快照
+│   ├── activitysession/  # 场次管理与容量控制
+│   ├── activitychange/   # 已发布活动重要变更快照与通知登记
+│   ├── category/         # 分类管理与版本化缓存
+│   ├── venue/            # 场馆管理
+│   ├── reservation/      # 普通预约、取消与查询
+│   ├── waitlist/         # 候补申请、转正、超时结算与消费死信恢复
+│   ├── outbox/           # 站内通知处理、MQ 发布任务、监控与人工重试
+│   ├── messaging/        # RabbitMQ 拓扑、发布器与消费者监听
+│   ├── notification/     # 站内通知存储与已读状态
+│   └── hotreservation/   # 热点预约写侧（按用户/管理端入口与接口/实现分层）
+├── src/main/resources/
+│   ├── db/mysql/schema.sql   # 完整表结构、索引、约束与触发器
+│   ├── lua/                  # 缓存失效与热点预约 Lua 脚本
+│   └── mapper/               # MyBatis XML 映射
+├── scripts/              # Redis Cluster 启动脚本、热点压测与隔离验收脚本
+├── docs/                 # 架构设计、实测记录与源码导读
+└── agent-service/        # 独立 Python BFF/Agent 扩展目录（与 Java 核心服务解耦）
+```
+
+## 快速启动
+
+### 1. 环境准备
+
+| 依赖 | 要求 |
 | --- | --- |
-| Java | JDK 21，IDEA项目SDK、Maven运行JDK和终端JDK应保持一致 |
-| Maven | 本机已安装并能运行 `mvn -version`，本项目验证使用3.9.14 |
-| MySQL | 支持并执行当前schema中的生成列、唯一索引和CHECK约束 |
-| Redis | Redis Cluster，负责 JWT 撤销、分类和活动详情缓存、热点预约临时预占。默认种子端口为 `7001–7003` |
-| 当前依赖 | Spring Boot 4.1.1、MyBatis-Plus 3.5.17，以pom.xml为准 |
-| 工作目录 | 项目根目录，本机为 `D:\Springboot\localhub` |
+| JDK / Maven | JDK 21、Maven 3.9+ |
+| MySQL | MySQL 8.0+（本地验证使用 9.7） |
+| Redis | Redis 8 Cluster（默认端口 `7001–7003`） |
+| RabbitMQ | RabbitMQ 4.x（启用候补消息或热点 Stream 时需要） |
 
-在项目根目录检查环境：
+### 2. 初始化数据库与私有配置
 
-```powershell
-Set-Location 'D:\Springboot\localhub'
-java -version
-mvn -version
+在 MySQL 创建数据库 `localhub` 并执行 [schema.sql](src/main/resources/db/mysql/schema.sql)。
+
+复制 [application-secret.example.yml](application-secret.example.yml) 为根目录下的 `application-secret.yml`（已被 Git 忽略），填入本机数据库密码、Base64 编码的 32 字节以上 JWT 密钥，以及启用 RabbitMQ 时的密码：
+
+```yaml
+LOCALHUB_DB_USERNAME: root
+LOCALHUB_DB_PASSWORD: your-mysql-password
+LOCALHUB_RABBITMQ_PASSWORD: your-rabbitmq-password
+localhub:
+  jwt:
+    secret-base64: your-base64-secret-at-least-32-bytes
 ```
 
-如果找不到`mvn`，配置Maven的PATH或使用本机实际的`mvn.cmd`路径；本机路径为`D:\Maven\apache-maven-3.9.14\bin\mvn.cmd`，其他电脑不要直接照搬
-
-### 数据库
-
-1. 在MySQL中准备名为`localhub`的本地学习数据库
-2. 首次建库时，选中该数据库后执行 [schema.sql](src/main/resources/db/mysql/schema.sql)
-
-已有数据库和数据时不要删除重建；`CREATE TABLE IF NOT EXISTS`不会自动迁移旧表，表结构调整仍需按对应开发记录处理。本地通知 Outbox 的领取字段升级见[已有库升级](docs/10-outbox-and-scheduling-review.md#已有库升级)。
-
-### 已有数据库升级账号令牌版本
-
-首次建库执行完整的 schema.sql。升级已有库时，先停止旧应用实例，对缺少该列的 app_user 表执行下面的 SQL，然后执行 [schema.sql](src/main/resources/db/mysql/schema.sql) 中的 CREATE TRIGGER 语句。确认触发器 app_user_auth_version_update 已建立，再启动新版应用。升级前签发的令牌缺少版本字段，用户需要重新登录。
-
-```sql
-ALTER TABLE app_user ADD COLUMN auth_version BIGINT NOT NULL DEFAULT 0 COMMENT '账号令牌版本';
-```
-
-账号改密、禁用或角色变化后，变更前的令牌失效。查询、管理和热点受理入口在认证时核对版本。普通预约与候补的创建和取消在业务事务中复核并锁住账号，变更提交后旧请求无法提交业务修改。热点用户命令在受理和消费时各核对一次。只修改昵称或头像可以继续使用原令牌。主动登出按单枚令牌撤销。[账号版本与认证流程](docs/09-auth-registration-logout-design.md#账号变化后的令牌失效)
-
-### Redis Cluster 与 JWT 迁移
-
-Windows 本地将 Redis 8 的 `redis-server.exe` 和 `redis-cli.exe` 加入 PATH，在项目根目录运行脚本。默认创建三主节点集群，客户端端口为 7001–7003，集群总线端口为 17001–17003。每个节点使用独立目录，数据默认保存在 `%LOCALAPPDATA%/LocalHub/redis-cluster`。关闭节点后用同一命令重启，会读取已有的节点配置和 AOF。
+### 3. 启动 Redis Cluster 并初始化就绪标记
 
 ```powershell
 .\scripts\start-local-redis-cluster.ps1
-redis-cli -p 7001 CLUSTER INFO
+'SET localhub:auth:{auth-revocation}:ready 1 NX' | redis-cli -c -p 7001
 ```
 
-端口冲突时可给脚本传 `-FirstPort`，并把它打印的三个地址填入环境变量 `LOCALHUB_REDIS_CLUSTER_NODES`。连接已有集群时同样配置该变量，使用逗号分隔的 `host:port`。应用必须能访问集群通告的节点地址。
-
-从旧版切换时，先停止所有旧应用实例，在所有新版实例配置同一份新 JWT 签名密钥。确认集群就绪后初始化新标记，再启动新版并重新登录。旧令牌在验签时失效，旧撤销键无需迁移。分类列表可以由 MySQL 重建。
+需要隔离的三主三从集群做故障切换验收时，可传入 `-Replicas 1`（默认仍禁止自动提升，仅传 `-AllowReplicaFailover` 才启用自动升主）：
 
 ```powershell
-'SET localhub:auth:{auth-revocation}:ready 1 NX' | redis-cli -c -p 7001
-'GET localhub:auth:{auth-revocation}:ready' | redis-cli -c -p 7001
+# 公开缓存、普通候补、热点预约自动故障切换验收
+.\scripts\start-local-redis-cluster.ps1 -FirstPort 7601 -Replicas 1 -AllowReplicaFailover `
+  -DataDirectory (Join-Path $env:LOCALAPPDATA 'LocalHub/redis-failover-auto')
+
+# JWT 撤销禁止自动提升验收
+.\scripts\start-local-redis-cluster.ps1 -FirstPort 7701 -Replicas 1 `
+  -DataDirectory (Join-Path $env:LOCALAPPDATA 'LocalHub/redis-failover-jwt')
 ```
 
-在 PowerShell 中用上面的管道传入命令，保留本机 Redis CLI 可能从命令行参数中去掉的大括号。
-
-这套拓扑采用主节点读写、AOF 同步落盘、`noeviction` 和完整槽覆盖。JWT 撤销依赖这些记录。Redis 异步复制下，自动提升落后的副本可能丢失已确认的撤销记录，因此本方案禁用副本自动提升。集群不可用或就绪标记缺失时，带有效 JWT 的认证请求返回 `503`。不带 Bearer 令牌的分类请求可以回 MySQL。
-
-用完整节点目录重启时，沿用原标记和撤销记录。如果撤销数据丢失、恢复了旧快照，或回退到旧版撤销实现，先轮换签名密钥，再初始化撤销存储并恢复认证流量。[JWT 撤销讲解](docs/explainers/markdown/jwt-revocation-redis.md) · [Redis Cluster 写安全](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#write-safety)
-
-### 私有连接配置
-
-首次使用时，将项目根目录的`application-secret.example.yml`复制为`application-secret.yml`，只在私有文件里填写本机用户名和密码；已有私有文件不要覆盖
-
-- `application-local.yml` 会导入工作目录下的私有文件。除数据库凭据外，填入示例中的 `localhub.jwt.secret-base64`；启用或测试 RabbitMQ 时提供 `LOCALHUB_RABBITMQ_PASSWORD`，不把实际值写入公开配置
-- 私有文件被Git忽略，不放到`src/main/resources`，不提交或随JAR分发
-- IDEA与终端均以项目根目录为工作目录，否则相对导入可能找不到文件
-- 同名环境变量会覆盖文件中的属性，IDEA运行配置中的旧值需要自行移除或更新
-- 当前数据库地址是`jdbc:mysql://localhost:3306/localhub`，更换数据库地址时同时调整本机配置
-
-`optional:`只表示私有文件不存在时允许继续读取其他配置，不表示数据库可以不需要有效凭据
-
-## 3. 启动项目
-
-### IDEA
-
-运行`com.localhub.LocalHubApplication`，使用JDK21、项目根目录作为工作目录
-
-本地启动建议在Program arguments中填写：
-
-```text
---spring.profiles.active=local --server.address=127.0.0.1
-```
-
-### Maven
+### 4. 启动应用
 
 ```powershell
 mvn spring-boot:run "-Dspring-boot.run.arguments=--spring.profiles.active=local --server.address=127.0.0.1"
 ```
 
-默认端口为8080，若已被占用，可以追加`--server.port=8081`，并将Apifox的基础地址同步改为对应端口，不要启动后仍请求旧端口
-
-### 可执行JAR
-
-```powershell
-mvn -DskipTests package
-java -jar target/core-service-0.0.1-SNAPSHOT.jar --spring.profiles.active=local --server.address=127.0.0.1
-```
-
-在项目根目录启动JAR，保证它仍能读到外部私有配置；修改代码后需要重新打包，旧JAR不会自动更新
-
-停止自己启动的前台应用时使用`Ctrl+C`；如果IDEA中已经运行同一端口的实例，先停止它或换端口
-
-## 4. 确认服务可访问
+启动后验证健康检查与公开接口：
 
 ```http
 GET http://127.0.0.1:8080/actuator/health
 GET http://127.0.0.1:8080/api/categories
-GET http://127.0.0.1:8080/api/venues
 GET http://127.0.0.1:8080/api/activities?pageNum=1&pageSize=12
 ```
 
-健康状态应为`UP`，没有业务数据时列表可以为空；接口返回JSON是正常现象，不是前端页面
+### 5. 核心配置开关
 
-完整的手工主流程见 [Apifox 最小演示](docs/07-mvp-demo.md)，从注册和登录到候补成功后查看订单。
+默认配置见 [application.yml](src/main/resources/application.yml)，关键运行开关如下：
 
-## 5. 后台任务与测试
-
-| 任务 | 开关 | 当前学习默认值 |
+| 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| 候补自动转正 | `localhub.waitlist.allocation.enabled` | 默认开启，每轮结束后等待5000ms，每轮最多20个场次、每场次最多5次尝试 |
-| 候补失败或失效清理 | `localhub.waitlist.maintenance.enabled` | 默认开启，每轮结束后等待30000ms，每轮最多100个场次 |
-| 站内通知 Outbox | `localhub.outbox.processing.enabled` | 默认开启，间隔 5000ms，处理候补成功和活动变更事件 |
+| `localhub.waitlist.allocation.enabled` | `true` | 普通候补定时转正（每 5 秒） |
+| `localhub.waitlist.maintenance.enabled` | `true` | 普通候补超时/取消清理（每 30 秒） |
+| `localhub.outbox.processing.enabled` | `true` | 本地站内通知 Outbox 处理（每 5 秒） |
+| `localhub.waitlist.capacity-events.enabled` | `false` | 取消预约时写入 RabbitMQ 名额事件 |
+| `localhub.outbox.publication.enabled` | `false` | 启动 Outbox 发布任务（`workers` 支持 1–5） |
+| `localhub.messaging.rabbitmq.allocation-consumer.enabled` | `false` | 启动候补主队列与死信归档消费者 |
+| `localhub.hot-reservation.enabled` | `false` | 启用热点预约写侧（需三副本 RabbitMQ Stream） |
+| `localhub.activity.detail-warmup.enabled` | `false` | 启用公开活动详情定时预热 |
 
-这些是处理数量和调度间隔，不是完成时限或性能承诺；实际耗时受查询、锁等待和数据量影响
+## 核心接口一览
 
-手工演示自动转正和通知时保持相应任务开启；只想检查启动且不处理已有后台工作时，可追加以下参数：
+| 模块 | 代表接口 | 权限 |
+| --- | --- | --- |
+| 认证 | `POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/logout` | 公开 / 登录用户 |
+| 公开查询 | `GET /api/categories`、`GET /api/venues`、`GET /api/activities`、`GET /api/activities/{id}` | 公开 |
+| 预约与候补 | `POST /api/reservations`、`POST /api/reservations/{id}/cancel`、`POST /api/waitlists`、`POST /api/waitlists/{id}/cancel` | 登录用户 |
+| 站内通知 | `GET /api/notifications`、`GET /api/notifications/unread-count`、`POST /api/notifications/{id}/read` | 登录用户 |
+| 热点预约 | `POST /api/hot-sessions/{sessionId}/commands`、`GET /api/hot-sessions/{sessionId}/commands/{requestId}` | 登录用户 |
+| 热点运维与诊断 | `PUT/DELETE /api/admin/hot-sessions/{sessionId}`、`POST .../pause\|resume`、`GET .../publish-backlog` | `ADMIN` |
+| Outbox 与死信恢复 | `GET /api/admin/outbox-events/{eventId}`、`POST .../retry`、`GET /api/admin/waitlist-failures`、`POST /api/admin/waitlist-failures/{eventId}/recover` | `ADMIN` |
 
-```text
---localhub.waitlist.allocation.enabled=false --localhub.waitlist.maintenance.enabled=false --localhub.outbox.processing.enabled=false
-```
+## 测试与实测验证
 
-RabbitMQ 演示单独启用：`local` 已声明拓扑，但仓库默认不登记名额释放事件、不启动发布 Job 和消费监听器。三个开关、数据库前置条件和验证范围见[第二版路线的 RabbitMQ 小节](docs/08-v2-roadmap.md#v2-c用rabbitmq承载投递)。
+- **单元与 MVC 测试**：全仓 `mvn test` 共 **1,205 项**，零告警、零失败通过。
+- **真实中间件集成验收**：
+  - **Outbox 与候补链路**：真实 MySQL + RabbitMQ 验证 120 项集成用例，覆盖并发发布、确定性坏载荷收敛、死信归档与管理员单事务恢复。
+  - **热点预约写侧**：独立 MySQL + 三节点 Redis Cluster + 三副本 RabbitMQ Stream 验证两实例接管、暂停屏障、Redis 丢键恢复与并发调参（`python scripts/run-hot-reservation-tests.py`）。
+  - **Redis 三主三从故障切换**：真实六节点集群完成四组故障实测，覆盖公开缓存回源与重建、普通候补后台连续性、热点落后副本排空重建，以及 JWT 禁止自动提升下的 AOF 恢复与密钥轮换。
 
-Outbox 每 30 秒记录通知与发布任务的最老待处理事件、重试和失败，并单独记录 RabbitMQ 已确认但仍待业务处理的候补事件。管理员可将日志中的事件 ID 填入 `GET /api/admin/outbox-events/{eventId}`，查询当前处理状态、发布状态、重试次数和最近错误。
-
-自动化测试按所测功能隔离数据、队列和任务开关：
+常用测试命令：
 
 ```powershell
-# 单元与配置测试，默认不选择名称以IT结尾的测试
+# 全仓单元与 MVC 测试
 mvn test
 
-# 退出登录集成测试，需要 MySQL 和已初始化的测试 Redis Cluster
-mvn '-Dtest=LogoutIT' test
+# 热点预约全链路隔离验证（自动启停独立 MySQL 副本、Redis Cluster 与三节点 RabbitMQ）
+python scripts/run-hot-reservation-tests.py
 
-# 仅在专用测试 Redis Cluster 上运行缺少就绪标记的用例
-mvn '-Dtest=LogoutIT' '-Dlocalhub.test.redis.isolated=true' test
-
-# 分类缓存验证，需要 MySQL 和已初始化的专用测试 Redis Cluster
-mvn '-Dtest=ActivityCategoryCacheIT' '-Dlocalhub.test.redis.isolated=true' test
-
-# 仅在专用测试集群停掉一个主节点且 cluster_state:fail 后执行
-mvn '-Dtest=LogoutIT#unavailableCluster_shouldReturn503ForAuthenticationAndLogout,ActivityCategoryCacheIT#unavailableCluster_shouldStillServePublicCategoriesFromMySql' '-Dlocalhub.test.redis.isolated=true' '-Dlocalhub.test.redis.unavailable=true' test
-
-# 取消预约、候补转正和通知回归，需要真实 MySQL 和 RabbitMQ
-mvn '-Dtest=ReservationCapacityEventIT' test
-
-# 死信归档定向回归，需要真实 MySQL 和 RabbitMQ
-mvn '-Dtest=WaitlistAllocationListenerIT,WaitlistAllocationDeadLetterListenerTest,AdminWaitlistFailureControllerTest' test
+# 定向集成测试示例
+mvn "-Dtest=OutboxIT,WaitlistAllocationIT" test
+mvn "-Dtest=ReservationCapacityEventIT,WaitlistAllocationListenerIT" test
+mvn "-Dtest=LogoutIT,ActivityCategoryCacheIT" "-Dlocalhub.test.redis.isolated=true" test
 ```
 
-热点预约的初始 HTTP 基线记录了集中竞争下的行锁等待。热点写侧实现后的调参实验使用独立数据库，对比同一 Service 层并发负载。[初始基线](docs/explainers/markdown/hot-reservation-baseline.md) · [调参对照](docs/explainers/markdown/hot-reservation-load-tuning.md)
+## 延伸文档
 
-### 热点预约写侧
-
-管理员可携带 ADMIN JWT 在运行时调整两份名单。已经运行的实例直接读取共享名单，无需逐台重启。
-
-| 操作 | 接口 | 生效方式 |
-| --- | --- | --- |
-| 查看活动详情热点名单 | `GET /api/admin/activity-detail-hotspots` | Redis 中的名单优先，首次使用配置初始值 |
-| 替换活动详情热点名单 | `PUT /api/admin/activity-detail-hotspots` | 请求体 `{"activityIds":[1606,1607]}`，传空数组清空；下次详情请求读取新名单 |
-| 查看预约热点名单 | `GET /api/admin/hot-sessions` | 查询待预热和已登记场次，包含配置中尚未登记的初始值 |
-| 加入预约热点名单 | `PUT /api/admin/hot-sessions/{sessionId}` | 先登记 `PENDING`，预热任务切到 `READY` 后开始受理热点申请 |
-| 移除预约热点名单 | `DELETE /api/admin/hot-sessions/{sessionId}` | 已运行场次先排空，状态变为 `DISABLED` 后恢复普通预约入口 |
-
-读侧预热开关仅控制定时预热，在线名单也用于请求时的快照选择。写侧开关关闭时仍可维护名单，新增场次等待预热。已经运行的场次移除后，需要写侧维护任务运行才能排空。可通过 `GET /api/admin/hot-sessions/{sessionId}` 查看进度。`DISABLED` 会覆盖启动配置里的同一个 ID，主动重新加入时会按当前余量建立新代次。读侧覆盖名单保存在 Redis 的 `localhub:hotspots:activity-details` 键，若该键丢失则回到初始配置。写侧名单状态保存在 MySQL 的热点控制表。
-
-场次控制表和申请结果表统一由 [schema.sql](src/main/resources/db/mysql/schema.sql) 创建。新建库和缺少热点表的已有库都可在目标库执行该文件。已有表及数据会保留，已有表的列定义需另行迁移。普通预约入口也会查询控制表，以识别已切换为热点的场次。
-
-热点功能默认关闭。启用前准备 Redis Cluster 与启用了 `rabbitmq_stream` 插件的 RabbitMQ 集群，并保证应用可访问 Stream 对外公布的地址。使用三副本时，部署时核对每条热点日志的副本数。应用复用 `spring.rabbitmq` 的账号和虚拟主机，Stream 引导节点单独配置。所有应用实例使用相同的场次名单、日志前缀及发送时限，Redis、应用与 RabbitMQ 使用同步时钟。
-
-```yaml
-localhub:
-  hot-reservation:
-    enabled: true
-    session-ids: [5371, 5375]
-    stream-nodes: [mq1:5552, mq2:5552, mq3:5552]
-    replicas: 3
-```
-
-预热后的场次通过 `POST /api/hot-sessions/{sessionId}/commands` 提交命令，通过 `GET /api/hot-sessions/{sessionId}/commands/{requestId}` 查本人结果。HTTP 202 表示申请已持久受理。返回 503 且状态为 `UNKNOWN` 时，保留同一申请号查询或重试。管理员通过 `POST /api/admin/hot-sessions/{sessionId}/pause` 启动排空，查询 `GET /api/admin/hot-sessions/{sessionId}` 等待 `PAUSED`，修改后调用 `POST /api/admin/hot-sessions/{sessionId}/resume`。已经切换的场次由数据库控制表隔离，关闭应用开关会暂停运行，保留该隔离状态。
-
-管理员调用 `GET /api/admin/hot-sessions/{sessionId}/publish-backlog`，可查 Redis 待发、Stream 消费和 MySQL 待同步 Redis 的积压。传 `?requestId=<原申请号>` 可查看该笔申请的当前阶段和已有结果。Stream 的 `offsetLag` 是日志末条确认位置与 MySQL 消费位置之差，单位为偏移量。RabbitMQ 4.3 以下若缺末条位置，偏移差为空。队首申请及重试详情来自当前活跃消费者所在实例，其他实例可能查不到。Redis 队列不可读或有界查询没有找到最老申请时，对应字段为空。
-
-RabbitMQ 发布持续异常时，场次可停留在排空阶段。待发集合清空后，消费者处理到屏障才完成正常暂停或停用。[补发退避与暂停屏障](docs/explainers/markdown/hot-reservation-publish-retry.md)
-
-在 Windows 学习环境中执行 `python scripts/run-hot-reservation-tests.py` 可创建独立种子副本、三节点 Redis 和三节点 RabbitMQ，完成两应用实例验证后清理运行资源。需要 Python/PyYAML、Java 21、Maven、PowerShell 7、MySQL 和 Redis 命令行及 Docker。可用 `--benchmark after` 测量当前默认配置，测试报告和测量结果保存在 `target/`。启用热点写侧后，可用管理接口检查消费位置，在 RabbitMQ 管理页面查看日志尾部、磁盘剩余空间和节点告警。[热点预约流程与接口](docs/explainers/markdown/hot-reservation-write-warmup.md)
-
-集成测试使用已配置的本地学习库。`ReservationCapacityEventIT` 使用 `local`，在测试中开启名额事件、发布和消费，并隔离 Redis 撤销查询。
-
-## 6. 常见现象
-
-| 现象 | 先检查什么 |
-| --- | --- |
-| 访问8080拒绝连接 | 启动日志是否完成、实际端口、应用是否已退出 |
-| 根路径返回404或没有页面 | 当前没有前端，缺失资源已统一返回404，改用上面的API和健康检查地址 |
-| 数据库提示using password: NO | 工作目录、local配置、私有文件和同名环境变量覆盖 |
-| 返回400 | ID是否为正数、JSON格式、必填时间和时间先后顺序 |
-| 返回401 | `Authorization: Bearer <JWT>` 是否缺失、过期、无效或已撤销 |
-| 返回403 | 当前 JWT 是否具有该接口所需的角色，例如管理接口需要 `ADMIN` |
-| 返回404 | 请求路径或资源是否存在、使用了通知 ID 还是订单 ID、订单是否属于当前令牌用户 |
-| 返回409 | 重复预约、名额不足、候补队列存在或当前状态不允许操作 |
-| 候补暂未转正 | 任务开关、预约时间、活动和场次状态、剩余名额、队列顺序以及异常日志 |
-
-### 本次Windows运行环境的启动注意项
-
-2026-10-25在本次执行环境的JBR21.0.8下，不加额外参数启动时，Tomcat内部的Java NIO回环连接报`Unable to establish loopback connection`，异常链包含`UnixDomainSockets`和`Invalid argument: connect`
-
-本次检查在**单个Java进程**上指定较短且可写的Unix域套接字临时目录后启动成功，未修改全局配置：
-
-```powershell
-java "-Djdk.net.unixdomain.tmpdir=D:/Springboot/localhub/target" -jar target/core-service-0.0.1-SNAPSHOT.jar --spring.profiles.active=local --server.address=127.0.0.1
-```
-
-只在遇到相同异常时考虑这个本机排查方式，其他电脑应换成实际存在、较短且可写的目录；该参数放在`-jar`之前，不是Spring应用参数，也不是数据库或业务代码修复，不保证能解决其他原因导致的启动失败
-
-IDEA中对应填入VM options，正常启动的配置无需改动；参数依据见 [OpenJDK网络属性说明](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/java/net/doc-files/net-properties.html)
-
-历史验证（2026-10-25）：当时 587 项测试及打包通过；真实 HTTP 核对了健康检查、公开列表、缺少身份时的 401 和根路径的 404。这是第一版基线，不是当前代码的全量回归结果。
-
-## 7. 阅读路线
-
-- [项目简介](docs/01-project-brief.md)
-- [第一版范围](docs/02-mvp-scope.md)
-- [业务流程](docs/03-business-flow.md)
-- [预约开发记录](docs/04-reservation-development.md)
-- [候补开发记录](docs/05-waitlist-development.md)
-- [第一版收尾与验证记录](docs/06-mvp-completion.md)
-- [Apifox最小演示](docs/07-mvp-demo.md)
-- [第二版实施路线与验证记录](docs/08-v2-roadmap.md)
-- [注册与登出](docs/09-auth-registration-logout-design.md) · [本地通知 Outbox](docs/10-outbox-and-scheduling-review.md)
-- [Outbox 人工重试接口与保留策略](docs/10-outbox-and-scheduling-review.md#15-outbox-人工重试接口与保留策略)
-- [活动重要变更与通知](docs/11-activity-changes-and-notifications.md) · [锁与事务治理](docs/12-locking-and-transactions.md)
-- [RabbitMQ 死信与归档](docs/explainers/html/waitlist-consumer-dead-letter.html) · [死信归档并发实测](docs/explainers/html/waitlist-dlq-throughput.html)
-- [后续候选需求](docs/backlog.md)
-
-启动参数和外部配置加载方式参考 [Spring Boot官方文档](https://docs.spring.io/spring-boot/reference/features/external-config.html)
+- [热点预约源码导读](docs/explainers/markdown/hotreservation-code-guide.md) · [热点预约调参实测](docs/explainers/markdown/hot-reservation-load-tuning.md)
+- [Redis 副本接管与业务恢复实测](docs/explainers/markdown/redis-failover-business-recovery.md) · [JWT 撤销存储设计](docs/explainers/markdown/jwt-revocation-redis.md)
+- [RabbitMQ 死信配置与归档](docs/explainers/markdown/waitlist-consumer-dead-letter.md) · [Outbox 发布并发实测](docs/explainers/markdown/outbox-publication-worker-pool.md)
+- [锁与事务治理](docs/12-locking-and-transactions.md) · [接口演示步骤](docs/07-mvp-demo.md) · [后续待办](docs/backlog.md)

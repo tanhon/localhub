@@ -13,6 +13,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
 
 /**
  * 配置JWT签发组件，使用HS256对称签名
@@ -70,7 +71,7 @@ public class JwtConfiguration {
 
         // 保留框架默认校验，并补充令牌规则
         decoder.setJwtValidator(
-                JwtValidators.createDefaultWithValidators(
+                JwtValidators.createDefaultWithValidators(List.of(
                         timeValidator,
                         new JwtIssuerValidator("localhub"),
                         new JwtAudienceValidator("localhub-api"),
@@ -78,7 +79,7 @@ public class JwtConfiguration {
                                 "sub",
                                 value -> isValidUserId(value)
                         )
-                )
+                ))
         );
 
         return new AccountJwtDecoder(decoder, timeValidator, tokenRevocationService, users);

@@ -42,6 +42,12 @@ management:
 
 
 localhub:
+  auth:
+    refresh:
+      ttl: 14d
+      cookie-secure: true
+      allowed-origins: []
+
   hot-reservation:
     # 执行 schema.sql 确保热点表存在，并准备三副本 Stream 后启用。
     enabled: false

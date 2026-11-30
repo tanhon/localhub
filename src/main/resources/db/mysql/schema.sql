@@ -75,6 +75,70 @@ CREATE TABLE IF NOT EXISTS auth_revoked_token
   COLLATE = utf8mb4_unicode_ci
     COMMENT = '访问令牌撤销记录';
 
+# 创建刷新令牌家族表（一次浏览器登录对应一条记录）
+CREATE TABLE IF NOT EXISTS auth_refresh_family
+(
+    family_id          BIGINT      NOT NULL AUTO_INCREMENT
+        COMMENT '刷新令牌家族ID',
+
+    user_id            BIGINT      NOT NULL
+        COMMENT '所属用户ID',
+
+    auth_version       BIGINT      NOT NULL
+        COMMENT '登录时记录的账号令牌版本快照',
+
+    expires_at         DATETIME(3) NOT NULL
+        COMMENT '家族绝对到期时间，按UTC保存',
+
+    revoked_at         DATETIME(3) NULL
+        COMMENT '家族撤销时间，按UTC保存，NULL表示未撤销',
+
+    current_token_hash BINARY(32)  NOT NULL
+        COMMENT '当前唯一有效的刷新令牌SHA-256哈希',
+
+    created_at         DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        COMMENT '创建时间',
+
+    updated_at         DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        ON UPDATE CURRENT_TIMESTAMP(3)
+        COMMENT '更新时间',
+
+    PRIMARY KEY (family_id),
+
+    CONSTRAINT fk_auth_refresh_family_user
+        FOREIGN KEY (user_id) REFERENCES app_user (id),
+
+    INDEX idx_auth_refresh_family_user_id (user_id),
+    INDEX idx_auth_refresh_family_expires_at (expires_at)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci
+    COMMENT = '刷新令牌家族表';
+
+# 创建刷新令牌历史哈希表（用于定位家族及检测历史令牌复用）
+CREATE TABLE IF NOT EXISTS auth_refresh_token
+(
+    token_hash BINARY(32)  NOT NULL
+        COMMENT '刷新令牌SHA-256哈希',
+
+    family_id  BIGINT      NOT NULL
+        COMMENT '所属刷新令牌家族ID',
+
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        COMMENT '签发时间',
+
+    PRIMARY KEY (token_hash),
+
+    CONSTRAINT fk_auth_refresh_token_family
+        FOREIGN KEY (family_id) REFERENCES auth_refresh_family (family_id)
+            ON DELETE CASCADE,
+
+    INDEX idx_auth_refresh_token_family_id (family_id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci
+    COMMENT = '刷新令牌哈希记录表';
+
 # 创建活动分类表
 CREATE TABLE IF NOT EXISTS activity_category
 (

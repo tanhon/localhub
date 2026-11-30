@@ -37,4 +37,16 @@ public interface AppUserMapper extends BaseMapper<AppUser> {
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     Long selectEnabledAuthVersionForShare(long userId);
 
+    /**
+     * 在短事务中按主键加共享锁读取完整账号信息，用于刷新令牌签发与轮换核对
+     */
+    @Select("""
+            SELECT id, email, password_hash, display_name, avatar_url, auth_version, system_role, status, created_at, updated_at
+            FROM app_user
+            WHERE id = #{userId}
+            FOR SHARE
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    AppUser selectByIdForShare(long userId);
+
 }

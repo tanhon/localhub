@@ -8,6 +8,7 @@ import com.localhub.activity.controller.AdminActivityController;
 import com.localhub.activity.service.ActivityService;
 import com.localhub.auth.dto.LoginResponse;
 import com.localhub.auth.service.AuthService;
+import com.localhub.auth.service.RefreshTokenService;
 import com.localhub.category.controller.ActivityCategoryController;
 import com.localhub.category.dto.ActivityCategoryResponse;
 import com.localhub.category.service.ActivityCategoryService;
@@ -88,7 +89,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @WebMvcTest({AuthController.class, ActivityCategoryController.class, ReservationController.class,
         WaitlistController.class, NotificationController.class, AdminActivityController.class})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import({SecurityConfiguration.class, JwtConfiguration.class, SecurityConfigurationTest.FixedClockConfiguration.class})
+@Import({SecurityConfiguration.class, JwtConfiguration.class, RefreshTokenCookieSupport.class,
+        SecurityConfigurationTest.FixedClockConfiguration.class})
 class SecurityConfigurationTest {
     @MockitoBean
     private AppUserMapper accountVersions;
@@ -111,6 +113,9 @@ class SecurityConfigurationTest {
 
     @MockitoBean
     private AuthService authService;
+
+    @MockitoBean
+    private RefreshTokenService refreshTokenService;
 
     @MockitoBean
     private ActivityCategoryService activityCategoryService;

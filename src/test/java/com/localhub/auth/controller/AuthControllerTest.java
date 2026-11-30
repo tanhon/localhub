@@ -1,10 +1,13 @@
 package com.localhub.auth.controller;
 
+import com.localhub.auth.config.RefreshTokenCookieSupport;
+import com.localhub.auth.service.RefreshTokenService;
 import com.localhub.auth.service.TokenRevocationService;
 import com.localhub.auth.dto.LoginResponse;
 import com.localhub.auth.service.AuthService;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -48,6 +51,18 @@ class AuthControllerTest {
 
     @MockitoBean
     private TokenRevocationService tokenRevocationService;
+
+    @MockitoBean
+    private RefreshTokenService refreshTokenService;
+
+    @MockitoBean
+    private RefreshTokenCookieSupport refreshTokenCookieSupport;
+
+    @BeforeEach
+    void setUpOriginDefaults() {
+        when(refreshTokenCookieSupport.classifyLoginOrigin(null))
+                .thenReturn(RefreshTokenCookieSupport.LoginOriginDecision.ABSENT);
+    }
 
     @Test
     void login_shouldReturnTokenWithNoStoreAndPreserveRawPassword() throws Exception {

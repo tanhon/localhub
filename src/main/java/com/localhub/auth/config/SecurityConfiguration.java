@@ -3,6 +3,7 @@ package com.localhub.auth.config;
 import com.localhub.common.exception.ErrorCode;
 import com.localhub.common.response.ApiResponse;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -11,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.AuthenticationServiceException;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationProvider;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.config.ObjectPostProcessor;
@@ -33,6 +35,7 @@ import java.nio.charset.StandardCharsets;
  * 配置JWT认证、个人接口访问和管理端ADMIN角色规则
  */
 @Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(RefreshTokenProperties.class)
 public class SecurityConfiguration {
 
 
@@ -75,6 +78,9 @@ public class SecurityConfiguration {
                         writeError(response, jsonMapper, ErrorCode.FORBIDDEN);
 
         var paths = PathPatternRequestMatcher.withDefaults();
+        var refreshCookieEndpoints = new OrRequestMatcher(
+                paths.matcher(HttpMethod.POST, "/api/auth/refresh"),
+                paths.matcher(HttpMethod.POST, "/api/auth/refresh/logout"));
         var transactionalWrites = new OrRequestMatcher(
                 paths.matcher(HttpMethod.POST, "/api/reservations"),
                 paths.matcher(HttpMethod.POST, "/api/reservations/{id}/cancel"),
@@ -82,6 +88,7 @@ public class SecurityConfiguration {
                 paths.matcher(HttpMethod.POST, "/api/waitlists/{id}/cancel"));
         var standard = jwtManager(jwtDecoder, jwtAuthenticationConverter);
         var transactional = jwtManager(jwtDecoder::decodeForTransactionalWrite, jwtAuthenticationConverter);
+        var defaultBearerResolver = new DefaultBearerTokenResolver();
 
         http
                 // 当前仅使用显式携带的Bearer令牌，不使用Cookie身份认证
@@ -100,12 +107,13 @@ public class SecurityConfiguration {
                 .logout(logout -> logout.disable())
 
                 .authorizeHttpRequests(authorize -> authorize
-                        // 注册和登录不要求已有JWT，仅放行准确的POST路径
+                        // 注册、登录和刷新令牌 Cookie 端点不要求已有 JWT，仅放行准确的 POST 路径
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/auth/login",
                                 "/api/auth/register"
                         ).permitAll()
+                        .requestMatchers(refreshCookieEndpoints).permitAll()
 
                         // 已有的公开查询接口
                         .requestMatchers(
@@ -148,8 +156,12 @@ public class SecurityConfiguration {
                         .anyRequest().denyAll()
                 )
 
-                // 使用框架提供的Bearer认证过滤器和现有验签组件
+                // 使用框架提供的Bearer认证过滤器和现有验签组件；刷新令牌 Cookie 端点跳过 Bearer 解析
                 .oauth2ResourceServer(resourceServer -> resourceServer
+                        .bearerTokenResolver(request ->
+                                refreshCookieEndpoints.matches(request)
+                                        ? null
+                                        : defaultBearerResolver.resolve(request))
                         .authenticationManagerResolver(request ->
                                 transactionalWrites.matches(request) ? transactional : standard)
                         .authenticationEntryPoint(authenticationFailure)

@@ -3,7 +3,9 @@ package com.localhub.auth.support;
 import com.localhub.user.mapper.AppUserMapper;
 import java.util.UUID;
 import com.localhub.auth.config.JwtConfiguration;
+import com.localhub.auth.config.RefreshTokenCookieSupport;
 import com.localhub.auth.config.SecurityConfiguration;
+import com.localhub.auth.service.RefreshTokenService;
 import com.localhub.auth.service.TokenRevocationService;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,7 +41,8 @@ import java.util.List;
  */
 @ActiveProfiles("test")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import({SecurityConfiguration.class, JwtConfiguration.class, JwtMvcTestSupport.FixedClockConfiguration.class})
+@Import({SecurityConfiguration.class, JwtConfiguration.class, RefreshTokenCookieSupport.class,
+        JwtMvcTestSupport.FixedClockConfiguration.class})
 public abstract class JwtMvcTestSupport {
     private static final Instant NOW = Instant.parse("2026-10-28T02:00:00Z");
     private static final String SECRET = newSecret();
@@ -56,6 +59,9 @@ public abstract class JwtMvcTestSupport {
 
     @MockitoBean
     protected TokenRevocationService tokenRevocationService;
+
+    @MockitoBean
+    protected RefreshTokenService refreshTokenService;
 
     @DynamicPropertySource
     static void jwtProperties(DynamicPropertyRegistry registry) {

@@ -20,7 +20,7 @@
 - **预约与候补**：支持预约、取消、满额候补、取消候补及超时/取消自动结算；取消预约释放名额后，优先按排队顺序为候补用户转正并发送站内通知。
 - **高并发热点预约**：支持运行时动态切换读侧和写侧热点名单。热点场次通过 Redis Lua 原子预占、RabbitMQ Stream 持久受理与 MySQL 顺序落库分流峰值，支持在线暂停排空、恢复切代与全链路积压诊断。
 - **可靠异步与死信恢复**：基于 MySQL Outbox 实现站内通知投递与候补名额信号发布，提供人工重试、消费死信归档与单事务人工复核恢复。
-- **身份认证与权限控制**：基于 Spring Security + HS256 JWT，支持账号改密/禁用/角色变更即时失效（`auth_version`）与单枚令牌登出撤销；用户接口按 JWT 身份隔离资源归属，`/api/admin/**` 统一要求 `ADMIN` 角色。
+- **身份认证与权限控制**：基于 Spring Security + HS256 JWT，支持 15 分钟短效 Access Token + 14 天 `HttpOnly` Cookie Refresh Token（严格单次轮换与历史令牌复用整链撤销）、账号改密/禁用/角色变更即时失效（`auth_version`）与单枚令牌登出撤销；用户接口按 JWT 身份隔离资源归属，`/api/admin/**` 统一要求 `ADMIN` 角色。
 
 ## 架构与关键设计
 
@@ -58,7 +58,7 @@ HTTP 请求 ──► Spring Security (HS256 JWT + auth_version + Redis 撤销�
 ```text
 localhub/
 ├── src/main/java/com/localhub/
-│   ├── auth/             # 注册、登录、HS256 JWT 签发验签与 Redis 撤销
+│   ├── auth/             # 注册、登录、HS256 JWT、Refresh Token 轮换与 Redis 撤销
 │   ├── activity/         # 活动管理、公开读缓存与热点详情快照
 │   ├── activitysession/  # 场次管理与容量控制
 │   ├── activitychange/   # 已发布活动重要变更快照与通知登记
@@ -156,7 +156,7 @@ GET http://127.0.0.1:8080/api/activities?pageNum=1&pageSize=12
 
 | 模块 | 代表接口 | 权限 |
 | --- | --- | --- |
-| 认证 | `POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/logout` | 公开 / 登录用户 |
+| 认证 | `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/refresh`、`POST /api/auth/refresh/logout`、`GET /api/auth/me`、`POST /api/auth/logout` | 公开 / 登录用户 |
 | 公开查询 | `GET /api/categories`、`GET /api/venues`、`GET /api/activities`、`GET /api/activities/{id}` | 公开 |
 | 预约与候补 | `POST /api/reservations`、`POST /api/reservations/{id}/cancel`、`POST /api/waitlists`、`POST /api/waitlists/{id}/cancel` | 登录用户 |
 | 站内通知 | `GET /api/notifications`、`GET /api/notifications/unread-count`、`POST /api/notifications/{id}/read` | 登录用户 |
@@ -166,7 +166,7 @@ GET http://127.0.0.1:8080/api/activities?pageNum=1&pageSize=12
 
 ## 测试与实测验证
 
-- **单元与 MVC 测试**：全仓 `mvn test` 共 **1,205 项**，零告警、零失败通过。
+- **单元与 MVC 测试**：全仓 `mvn test` 共 **1,226 项**，零告警、零失败通过。
 - **真实中间件集成验收**：
   - **Outbox 与候补链路**：真实 MySQL + RabbitMQ 验证 120 项集成用例，覆盖并发发布、确定性坏载荷收敛、死信归档与管理员单事务恢复。
   - **热点预约写侧**：独立 MySQL + 三节点 Redis Cluster + 三副本 RabbitMQ Stream 验证两实例接管、暂停屏障、Redis 丢键恢复与并发调参（`python scripts/run-hot-reservation-tests.py`）。

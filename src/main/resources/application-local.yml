@@ -15,6 +15,13 @@ spring:
         "[socketTimeout]": ${LOCALHUB_DB_SOCKET_TIMEOUT_MS:8000}
 
 localhub:
+  auth:
+    refresh:
+      cookie-secure: false
+      allowed-origins:
+        - http://127.0.0.1:8080
+        - http://localhost:8080
+
   messaging:
     rabbitmq:
       enabled: true

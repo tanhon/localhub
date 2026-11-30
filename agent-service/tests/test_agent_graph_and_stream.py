@@ -1,0 +1,736 @@
+import asyncio
+import json
+import sqlite3
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from openai import RateLimitError
+from pydantic import SecretStr
+
+from app.config import Settings
+from app.main import create_app
+
+
+ORIGIN = "http://agent.test"
+CONVERSATIONS = "/api/v1/conversations"
+EMAIL_A = "day3-a@example.test"
+EMAIL_B = "day3-b@example.test"
+JWT_A = "day3.test.jwt-account-a"
+JWT_B = "day3.test.jwt-account-b"
+MODEL_SECRET = "day3-test-model-secret"
+ACTIVITY_ID = 9007199254740997
+CATEGORY_ID = 9007199254740999
+ORDER_ID = 9007199254741001
+START = "2026-12-05T18:00:00"
+END = "2026-12-05T19:00:00"
+LATEST_END = "2026-12-05T19:45:00"
+SEARCH_DATE = "2026-12-05"
+STORED_ORDER = [5601, 5600, 5602]
+ToolStep = Callable[[list[AnyMessage]], AIMessage | Awaitable[AIMessage]]
+
+
+def api_response(data: object) -> httpx.Response:
+    return httpx.Response(200, json={"code": 200, "message": "success", "data": data})
+
+
+def page(*records: dict, page_num: int = 1, page_size: int = 10) -> dict:
+    return {
+        "total": len(records), "totalPages": 1, "pageNum": page_num,
+        "pageSize": page_size, "records": list(records),
+    }
+
+
+class MockLocalHub:
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+        self.detail_requests = 0
+        self.detail_starts_at = START
+        self.read_failure: int | str | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        assert request.url.host == "localhub.test"
+        path = request.url.path
+        authorization = request.headers.get("authorization")
+        if path == "/api/auth/login":
+            assert request.method == "POST" and authorization is None
+            body = json.loads(request.content)
+            assert body["email"] in {EMAIL_A, EMAIL_B}
+            return api_response({
+                "accessToken": JWT_A if body["email"] == EMAIL_A else JWT_B,
+                "tokenType": "Bearer",
+                "expiresAt": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                "userId": 1001 if body["email"] == EMAIL_A else 1002,
+                "displayName": "测试用户",
+            })
+        assert request.method == "GET"
+        if path == "/api/auth/me":
+            assert authorization in {f"Bearer {JWT_A}", f"Bearer {JWT_B}"}
+            account_a = authorization == f"Bearer {JWT_A}"
+            return api_response({
+                "id": 1001 if account_a else 1002,
+                "email": EMAIL_A if account_a else EMAIL_B,
+                "displayName": "测试用户", "avatarUrl": None, "systemRole": "USER",
+            })
+        public = path == "/api/categories" or path.startswith("/api/activities")
+        assert authorization == (None if public else f"Bearer {JWT_A}")
+        if path == "/api/categories":
+            return api_response([{"id": CATEGORY_ID, "name": "运动", "iconUrl": None, "sortOrder": 1}])
+        if path == "/api/activities":
+            newer_activity = request.url.params.get("keyword") == "游泳"
+            return api_response(page({
+                "id": ACTIVITY_ID + 1 if newer_activity else ACTIVITY_ID,
+                "title": "游泳" if newer_activity else "羽毛球", "summary": "活动摘要",
+                "coverUrl": None, "categoryId": CATEGORY_ID, "categoryName": "运动",
+                "venueId": 23, "venueName": "社区体育馆", "city": "杭州", "district": "西湖",
+                "address": "体育馆地址", "nextSessionStartTime": START,
+            }, page_num=int(request.url.params["pageNum"]), page_size=int(request.url.params["pageSize"])))
+        if path == f"/api/activities/{ACTIVITY_ID}":
+            self.detail_requests += 1
+            first = self.detail_requests == 1
+            sessions = STORED_ORDER if first else [5600, 5602, 5601]
+            return api_response({
+                "id": ACTIVITY_ID, "title": "羽毛球", "summary": "活动摘要",
+                "description": "活动介绍。" * 150 + "这段长介绍的末尾", "coverUrl": None,
+                "categoryId": CATEGORY_ID, "categoryName": "运动", "categoryIconUrl": None,
+                "venueId": 23, "venueName": "社区体育馆", "city": "杭州", "district": "西湖",
+                "address": "体育馆地址", "venueDescription": None, "contactPhone": None,
+                "publishedAt": "2026-11-30T10:00:00",
+                "sessions": [{
+                    "id": session_id, "startTime": self.detail_starts_at,
+                    "endTime": LATEST_END if session_id == 5600 and not first else END,
+                    "bookingStartTime": "2026-12-01T09:00:00",
+                    "bookingEndTime": "2026-12-05T17:00:00",
+                    "locationDetail": "一楼", "capacity": 20, "remainingCapacity": 4,
+                } for session_id in sessions],
+            })
+        if path == "/api/activities/9999":
+            return httpx.Response(404, json={"message": f"内部错误 {JWT_A}"})
+        if self.read_failure == "timeout":
+            raise httpx.ReadTimeout(f"上游超时 {JWT_A}", request=request)
+        if isinstance(self.read_failure, int):
+            return httpx.Response(self.read_failure, json={"message": f"内部错误 {JWT_A}"})
+        if path in {"/api/reservations", "/api/waitlists"}:
+            reservation = path == "/api/reservations"
+            record = {
+                "id": ORDER_ID, "sessionId": 5600, "activityId": ACTIVITY_ID,
+                "activityTitle": "羽毛球", "venueName": "社区体育馆",
+                "startTime": START, "endTime": END,
+            }
+            if reservation:
+                record.update(status="CONFIRMED", reservedAt=START, cancelledAt=None)
+            else:
+                record.update(
+                    status="SUCCESS", joinedAt=START, processedAt=START,
+                    reservationOrderId=ORDER_ID, failureReason=None, statusHint="候补成功",
+                )
+            return api_response(page(record))
+        if path == "/api/notifications":
+            return api_response(page({
+                "id": ORDER_ID, "type": "RESERVATION", "title": "预约成功", "content": "预约成功",
+                "bizType": "RESERVATION", "bizId": ORDER_ID, "isRead": 0,
+                "readAt": None, "createdAt": START, "occurredAt": START,
+            }))
+        assert path == "/api/notifications/unread-count"
+        return api_response(7)
+
+
+class ScriptedModel:
+    def __init__(self, *steps: AIMessage | ToolStep) -> None:
+        self.steps = deque(steps)
+        self.inputs: list[list[AnyMessage]] = []
+        self.tools: list[dict] = []
+
+    def bind_tools(self, tools: list[dict]) -> "ScriptedModel":
+        self.tools = tools
+        return self
+
+    async def ainvoke(self, messages: list[AnyMessage], **kwargs) -> AIMessage:
+        self.inputs.append(list(messages))
+        assert isinstance(messages[0], SystemMessage)
+        # 兼容接口要求每批 tool_calls 后紧跟全部对应的 ToolMessage。
+        pending: set[str] = set()
+        for message in messages[1:]:
+            if isinstance(message, ToolMessage):
+                pending.remove(message.tool_call_id)
+            else:
+                assert not pending
+                if isinstance(message, AIMessage):
+                    pending.update(call["id"] for call in message.tool_calls)
+        assert not pending
+        step = self.steps.popleft()
+        if isinstance(step, AIMessage):
+            return step
+        result = step(messages)
+        return await result if isinstance(result, Awaitable) else result
+
+
+def ask(*calls: tuple[str, dict]) -> AIMessage:
+    return AIMessage(content="", tool_calls=[
+        {"name": name, "args": arguments, "id": str(uuid4())} for name, arguments in calls
+    ])
+
+
+def candidate_list(messages: list[AnyMessage], name: str) -> list[dict]:
+    prompt = messages[0].content
+    assert isinstance(prompt, str)
+    prefix = f"{name} = "
+    return json.loads(next(line.removeprefix(prefix) for line in prompt.splitlines() if line.startswith(prefix)))
+
+
+def tool_result(messages: list[AnyMessage], name: str) -> dict:
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage) and message.name == name:
+            return json.loads(message.content)
+    pytest.fail(f"模型未收到 {name} 的工具结果")
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None, localhub_base_url="http://localhub.test", allowed_origins=[ORIGIN],
+        agent_sqlite_path=tmp_path / "agent.sqlite3",
+        dashscope_base_url=None, dashscope_api_key=None,
+    )
+
+
+def login(client: TestClient, email: str = EMAIL_A) -> dict[str, str]:
+    response = client.post(
+        "/api/v1/auth/login", headers={"Origin": ORIGIN},
+        json={"email": email, "password": "day3-test-password"},
+    )
+    assert response.status_code == 200
+    return {"Origin": ORIGIN, "X-CSRF-Token": response.json()["csrfToken"]}
+
+
+def new_conversation(client: TestClient, headers: dict[str, str]) -> str:
+    response = client.post(CONVERSATIONS, headers=headers)
+    assert response.status_code == 201
+    return f"{CONVERSATIONS}/{response.json()['conversationId']}"
+
+
+def parse_sse(response) -> list[tuple[str, dict]]:
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == "text/event-stream"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.text.endswith("\n\n")
+    events = []
+    for frame in response.text.rstrip("\n").split("\n\n"):
+        event_line, data_line = frame.splitlines()
+        assert event_line.startswith("event: ") and data_line.startswith("data: ")
+        events.append((event_line.removeprefix("event: "), json.loads(data_line.removeprefix("data: "))))
+    assert events[0][0] == "meta"
+    assert events[-1][0] in {"done", "error"}
+    assert [name for name, _ in events if name in {"meta", "done", "error"}] == [
+        "meta", events[-1][0],
+    ]
+    return events
+
+
+def stream(client, path: str, headers: dict[str, str], content: str) -> list[tuple[str, dict]]:
+    response = client.post(f"{path}/messages/stream", headers=headers, json={"content": content})
+    return parse_sse(response)
+
+
+def answer(events: list[tuple[str, dict]]) -> str:
+    assert events[-1] == (
+        "done", {"messageId": events[0][1]["messageId"], "finishReason": "completed"},
+    )
+    return "".join(payload["delta"] for name, payload in events if name == "text_delta")
+
+
+def warmup_steps() -> list[AIMessage]:
+    return [
+        ask(("search_activities", {"keyword": "羽毛球"})),
+        ask(("get_activity_detail", {"activity_id": ACTIVITY_ID})),
+        AIMessage(content="社区体育馆有三场羽毛球活动。"),
+    ]
+
+
+def followup_steps(selected_ids: list[str]) -> list[ToolStep]:
+    def refetch(messages: list[AnyMessage]) -> AIMessage:
+        previous = candidate_list(messages, "candidate_sessions")
+        assert [(item["position"], item["sessionId"]) for item in previous] == [
+            (1, "5601"), (2, "5600"), (3, "5602"),
+        ]
+        second = previous[1]
+        selected_ids.append(second["sessionId"])
+        return ask(("get_activity_detail", {"activity_id": int(second["activityId"])}))
+
+    def respond(messages: list[AnyMessage]) -> AIMessage:
+        sessions = tool_result(messages, "get_activity_detail")["data"]["sessions"]
+        current = next(item for item in sessions if item["id"] == selected_ids[-1])
+        assert [item["id"] for item in sessions] == ["5600", "5602", "5601"]
+        return AIMessage(content=f"上次展示的第二场将在 {current['endTime']} 结束。")
+
+    return [refetch, respond]
+
+
+def test_sse_streams_cards_and_persists_matching_message_id(settings: Settings) -> None:
+    backend = MockLocalHub()
+    text = "社区体育馆的羽毛球活动共有三场，请查看场次卡片。" + "场次余量以实时查询为准。" * 30
+    model = ScriptedModel(*warmup_steps()[:2], AIMessage(content=text))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "  帮我找羽毛球活动并看场次  ")
+        meta = events[0][1]
+        assert set(meta) == {"conversationId", "runId", "messageId"}
+        assert meta["conversationId"] == path.rsplit("/", 1)[-1]
+        UUID(meta["runId"])
+        UUID(meta["messageId"])
+        statuses = [payload for name, payload in events if name == "status"]
+        assert {"working", "reading"} <= {status["stage"] for status in statuses} <= {
+            "working", "reading", "preparing",
+        }
+        assert all(set(status) == {"stage", "message"} and status["message"] for status in statuses)
+        assert [payload for name, payload in events if name == "activity_cards"] == [{
+            "items": [{
+                "activityId": str(ACTIVITY_ID), "sessionId": str(session_id), "title": "羽毛球",
+                "startsAt": f"{START}+08:00", "endsAt": f"{END}+08:00", "remainingCapacity": 4,
+            } for session_id in STORED_ORDER],
+        }]
+        assert sum(name == "text_delta" for name, _ in events) > 1
+        assert answer(events) == text
+        assert "Asia/Shanghai" in model.inputs[0][0].content
+        detail = client.get(path)
+        assert detail.status_code == 200
+        user, assistant = detail.json()["messages"]
+        assert user["role"] == "user" and user["content"] == "帮我找羽毛球活动并看场次"
+        assert assistant["role"] == "assistant" and assistant["content"] == text
+        assert assistant["messageId"] == meta["messageId"]
+        assert datetime.fromisoformat(assistant["createdAt"]).tzinfo is not None
+        with closing(sqlite3.connect(settings.agent_sqlite_path)) as database:
+            assert database.execute(
+                "SELECT message_id FROM conversation_messages WHERE role = 'assistant'"
+            ).fetchone() == (meta["messageId"],)
+
+
+def test_candidates_keep_original_position_then_clear_after_new_search(settings: Settings) -> None:
+    backend = MockLocalHub()
+    selected: list[str] = []
+    model = ScriptedModel(
+        *warmup_steps(), *followup_steps(selected),
+        ask(("search_activities", {"keyword": "游泳"})), AIMessage(content="找到了游泳活动。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        answer(stream(client, path, headers, "找羽毛球场次"))
+        followup = stream(client, path, headers, "第二场几点结束")
+        assert LATEST_END in answer(followup)
+        assert selected == ["5600"] and backend.detail_requests == 2
+
+        answer(stream(client, path, headers, "改查游泳"))
+        assert candidate_list(model.inputs[-2], "candidate_sessions")
+        assert candidate_list(model.inputs[-1], "candidate_sessions") == []
+        current = candidate_list(model.inputs[-1], "candidate_activities")
+        assert [(item["position"], item["activityId"]) for item in current] == [(1, str(ACTIVITY_ID + 1))]
+
+
+def test_candidates_restore_after_app_restart_and_relogin(settings: Settings) -> None:
+    backend = MockLocalHub()
+    transport = httpx.MockTransport(backend)
+    first_app = create_app(settings, transport=transport, chat_model=ScriptedModel(*warmup_steps()))
+    with TestClient(first_app, base_url=ORIGIN) as client:
+        old_headers = login(client)
+        path = new_conversation(client, old_headers)
+        answer(stream(client, path, old_headers, "找羽毛球场次"))
+        old_cookie = client.cookies["localhub_agent_session"]
+
+    selected: list[str] = []
+    model = ScriptedModel(*followup_steps(selected))
+    restarted = create_app(settings, transport=transport, chat_model=model)
+    with TestClient(restarted, base_url=ORIGIN) as client:
+        old_session = client.get(path, headers={"Cookie": f"localhub_agent_session={old_cookie}"})
+        assert old_session.status_code == 401
+        headers = login(client)
+        assert headers["X-CSRF-Token"] != old_headers["X-CSRF-Token"]
+        assert LATEST_END in answer(stream(client, path, headers, "第二场几点结束"))
+        assert selected == ["5600"]
+        assert len(client.get(path).json()["messages"]) == 4
+
+
+def test_read_tools_validate_project_and_never_persist_credentials(settings: Settings) -> None:
+    backend = MockLocalHub()
+    model = ScriptedModel(
+        ask(
+            ("list_categories", {}),
+            ("search_activities", {"begin_date": SEARCH_DATE, "end_date": "2026-12-04"}),
+            ("get_activity_detail", {"activity_id": 9999}),
+            ("invented_tool", {}),
+            ("list_my_reservations", {"user_id": 1002, "access_token": "forged"}),
+        ),
+        ask(
+            ("search_activities", {
+                "keyword": "羽毛球", "category_id": CATEGORY_ID, "city": "杭州", "district": "西湖",
+                "begin_date": SEARCH_DATE, "end_date": SEARCH_DATE, "page_num": 2, "page_size": 3,
+            }),
+            ("list_my_reservations", {"status": "CONFIRMED"}),
+            ("list_my_waitlists", {"status": "SUCCESS", "page_num": 2, "page_size": 4}),
+        ),
+        ask(("get_activity_detail", {"activity_id": ACTIVITY_ID})),
+        AIMessage(content="分类、场次、预约和候补已查到。"),
+        ask(("list_my_notifications", {"is_read": 0})),
+        AIMessage(content="你有七条未读通知。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        answer(stream(client, path, headers, "查活动、预约和候补"))
+        assert answer(stream(client, path, headers, "我有几条未读通知")) == "你有七条未读通知。"
+
+        definitions = {tool["function"]["name"]: tool["function"]["parameters"] for tool in model.tools}
+        assert set(definitions) == {
+            "list_categories", "search_activities", "get_activity_detail", "list_my_reservations",
+            "list_my_waitlists", "list_my_notifications",
+        }
+        assert all(
+            "user_id" not in schema.get("properties", {}) and "access_token" not in schema.get("properties", {})
+            for schema in definitions.values()
+        )
+        assert tool_result(model.inputs[1], "list_categories")["data"][0]["id"] == str(CATEGORY_ID)
+        invalid_date = tool_result(model.inputs[1], "search_activities")["error"]
+        assert invalid_date["code"] == "INVALID_TOOL_ARGUMENTS"
+        assert "结束日期" in invalid_date["message"] and "开始日期" in invalid_date["message"]
+        assert tool_result(model.inputs[1], "get_activity_detail")["error"]["code"] == "ACTIVITY_NOT_FOUND"
+        assert tool_result(model.inputs[1], "invented_tool")["error"]["code"] == "UNKNOWN_TOOL"
+        forged_params = tool_result(model.inputs[1], "list_my_reservations")["error"]
+        assert forged_params["code"] == "INVALID_TOOL_ARGUMENTS" and "forged" not in str(forged_params)
+        assert tool_result(model.inputs[2], "search_activities")["data"]["records"][0]["id"] == str(ACTIVITY_ID)
+        reservation = tool_result(model.inputs[2], "list_my_reservations")["data"]["records"][0]
+        waitlist = tool_result(model.inputs[2], "list_my_waitlists")["data"]["records"][0]
+        for item in (reservation, waitlist):
+            assert (item["id"], item["activityId"], item["sessionId"], item["startTime"]) == (
+                str(ORDER_ID), str(ACTIVITY_ID), "5600", START,
+            )
+        assert waitlist["reservationOrderId"] == str(ORDER_ID)
+        detail = tool_result(model.inputs[3], "get_activity_detail")["data"]
+        assert "这段长介绍的末尾" not in detail.get("description", "")
+        assert detail["sessions"][0]["startTime"] == START
+        notifications = tool_result(model.inputs[-1], "list_my_notifications")["data"]
+        assert notifications["unreadCount"] == 7
+        assert notifications["records"][0]["bizId"] == str(ORDER_ID)
+
+        search_requests = [
+            request for request in backend.requests if request.url.path == "/api/activities"
+        ]
+        assert len(search_requests) == 1
+        assert dict(search_requests[0].url.params) == {
+            "keyword": "羽毛球", "categoryId": str(CATEGORY_ID), "city": "杭州", "district": "西湖",
+            "beginDate": SEARCH_DATE, "endDate": SEARCH_DATE, "pageNum": "2", "pageSize": "3",
+        }
+        expected = {
+            "/api/reservations": {"status": "CONFIRMED", "pageNum": "1", "pageSize": "10"},
+            "/api/waitlists": {"status": "SUCCESS", "pageNum": "2", "pageSize": "4"},
+            "/api/notifications": {"isRead": "0", "pageNum": "1", "pageSize": "10"},
+            "/api/notifications/unread-count": {},
+        }
+        personal = [request for request in backend.requests if request.url.path in expected]
+        assert len(personal) == len(expected)
+        assert {request.url.path: dict(request.url.params) for request in personal} == expected
+        assert all(request.headers["authorization"] == f"Bearer {JWT_A}" for request in personal)
+
+        # 服务仍在运行时读取 WAL，避免关闭连接触发归并后漏查。
+        files = list(settings.agent_sqlite_path.parent.iterdir())
+        assert settings.agent_sqlite_path in files
+        assert any(path.name.endswith("-wal") and path.stat().st_size > 0 for path in files)
+        with closing(sqlite3.connect(settings.agent_sqlite_path)) as database:
+            assert database.execute("SELECT count(*) FROM checkpoints").fetchone()[0] > 0
+            assert database.execute("SELECT count(*) FROM conversation_messages").fetchone() == (4,)
+        for secret in (JWT_A, headers["X-CSRF-Token"], client.cookies["localhub_agent_session"]):
+            assert secret not in repr(model.inputs)
+            for file in files:
+                assert secret.encode() not in file.read_bytes(), file.name
+
+
+def test_invalid_date_size_id_and_read_flag_are_rejected_before_java(settings: Settings) -> None:
+    backend = MockLocalHub()
+    attempt = ask(
+        ("search_activities", {"begin_date": "2026-02-30"}),
+        ("search_activities", {"end_date": "20261205"}),
+        ("search_activities", {"page_size": 11}),
+        ("get_activity_detail", {"activity_id": 0}),
+        ("list_my_notifications", {"is_read": False}),
+    )
+    model = ScriptedModel(attempt, AIMessage(content="请调整查询条件。"))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        assert answer(stream(client, path, headers, "尝试查询")) == "请调整查询条件。"
+
+    results = {
+        message.tool_call_id: json.loads(message.content)["error"]
+        for message in model.inputs[1] if isinstance(message, ToolMessage)
+    }
+    assert len(results) == len(attempt.tool_calls)
+    for call, field in zip(
+        attempt.tool_calls, ("begin_date", "end_date", "page_size", "activity_id", "is_read"), strict=True,
+    ):
+        assert results[call["id"]]["code"] == "INVALID_TOOL_ARGUMENTS"
+        assert field in results[call["id"]]["message"]
+    assert all(request.url.path.startswith("/api/auth/") for request in backend.requests)
+
+
+def test_tool_round_limit_and_message_window_survive_next_turn(settings: Settings) -> None:
+    backend = MockLocalHub()
+    # 给每轮独立的 tool call ID，验证截断后仍有一一对应的工具结果。
+    model = ScriptedModel(*[
+        ask(("list_categories", {}), ("list_categories", {})) for _ in range(5)
+    ], AIMessage(content="下一轮可以继续。"))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        text = answer(stream(client, path, headers, "一直查分类"))
+        assert "上限" in text
+        assert len(model.inputs) == 5
+        assert sum(request.url.path == "/api/categories" for request in backend.requests) == 8
+        assert answer(stream(client, path, headers, "继续对话")) == "下一轮可以继续。"
+        assert isinstance(model.inputs[-1][-1], HumanMessage)
+        assert model.inputs[-1][-1].content == "继续对话"
+        assert len(model.inputs[-1]) < 1 + 1 + 4 * 3 + 1 + 1
+
+
+def test_pre_stream_validation_checks_csrf_content_and_ownership(settings: Settings) -> None:
+    backend = MockLocalHub()
+    model = ScriptedModel()
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        route = f"{path}/messages/stream"
+        response = client.post(route, headers=headers, json={"content": " \t\n "})
+        assert response.status_code == 422
+        for bad_headers in ({"Origin": ORIGIN}, {**headers, "X-CSRF-Token": "invalid"}):
+            assert client.post(route, headers=bad_headers, json={"content": "你好"}).status_code == 403
+        missing = client.post(
+            f"{CONVERSATIONS}/missing/messages/stream", headers=headers, json={"content": "你好"},
+        )
+        assert client.get(path).json()["messages"] == []
+        foreign = client.post(route, headers=login(client, EMAIL_B), json={"content": "你好"})
+        assert foreign.status_code == missing.status_code == 404
+        assert foreign.json() == missing.json()
+        assert model.inputs == []
+
+
+async def async_user_conversation(client: httpx.AsyncClient) -> tuple[dict[str, str], str]:
+    login_response = await client.post(
+        "/api/v1/auth/login", headers={"Origin": ORIGIN},
+        json={"email": EMAIL_A, "password": "day3-test-password"},
+    )
+    assert login_response.status_code == 200
+    headers = {"Origin": ORIGIN, "X-CSRF-Token": login_response.json()["csrfToken"]}
+    created = await client.post(CONVERSATIONS, headers=headers)
+    assert created.status_code == 201
+    return headers, f"{CONVERSATIONS}/{created.json()['conversationId']}"
+
+
+def test_busy_conversation_returns_409_without_queueing(settings: Settings) -> None:
+    async def exercise() -> None:
+        started, can_finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_answer(_messages: list[AnyMessage]) -> AIMessage:
+            started.set()
+            await can_finish.wait()
+            return AIMessage(content="第一轮完成。")
+
+        model = ScriptedModel(slow_answer, AIMessage(content="下一轮完成。"))
+        app = create_app(settings, transport=httpx.MockTransport(MockLocalHub()), chat_model=model)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
+        ) as client:
+            headers, path = await async_user_conversation(client)
+            route = f"{path}/messages/stream"
+            first = asyncio.create_task(client.post(route, headers=headers, json={"content": "第一轮"}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                second = await asyncio.wait_for(
+                    client.post(route, headers=headers, json={"content": "不能排队"}), timeout=5,
+                )
+                assert second.status_code == 409
+            finally:
+                can_finish.set()
+                response = await asyncio.wait_for(first, timeout=5)
+            assert answer(parse_sse(response)) == "第一轮完成。"
+            third = await client.post(route, headers=headers, json={"content": "下一轮"})
+            assert answer(parse_sse(third)) == "下一轮完成。"
+            detail = (await client.get(path)).json()
+            assert [message["content"] for message in detail["messages"]] == [
+                "第一轮", "第一轮完成。", "下一轮", "下一轮完成。",
+            ]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_disconnect_cancels_model_and_releases_conversation(settings: Settings, spec_version: str) -> None:
+    async def exercise() -> None:
+        started, cancelled, disconnect = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def disconnected_answer(_messages: list[AnyMessage]) -> AIMessage:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        model = ScriptedModel(disconnected_answer, AIMessage(content="可以继续。"))
+        app = create_app(settings, transport=httpx.MockTransport(MockLocalHub()), chat_model=model)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
+        ) as client:
+            headers, path = await async_user_conversation(client)
+            route = f"{path}/messages/stream"
+            request = client.build_request("POST", route, headers=headers, json={"content": "即将断开"})
+            send_messages = []
+            received_body = False
+
+            async def receive() -> dict:
+                nonlocal received_body
+                if not received_body:
+                    received_body = True
+                    return {"type": "http.request", "body": request.content, "more_body": False}
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict) -> None:
+                send_messages.append(message)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": spec_version},
+                "http_version": "1.1", "scheme": "http", "method": "POST", "path": route,
+                "raw_path": route.encode(), "query_string": b"", "root_path": "",
+                "headers": [(key.lower(), value) for key, value in request.headers.raw],
+                "client": ("127.0.0.1", 12345), "server": ("agent.test", 80),
+            }
+            task = asyncio.create_task(app(scope, receive, send))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                assert send_messages[0]["status"] == 200
+                assert send_messages[1]["body"].startswith(b"event: meta\n")
+            finally:
+                disconnect.set()
+                await asyncio.wait_for(task, timeout=5)
+            assert cancelled.is_set()
+            assert [message["role"] for message in (await client.get(path)).json()["messages"]] == ["user"]
+            resumed = await client.post(route, headers=headers, json={"content": "连接恢复"})
+            assert answer(parse_sse(resumed)) == "可以继续。"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("failure", "code", "retryable"), [
+    ("timeout", "MODEL_TIMEOUT", True),
+    ("rate-limit", "MODEL_RATE_LIMITED", True),
+    ("unexpected", "MODEL_ERROR", True),
+    ("unconfigured", "MODEL_NOT_CONFIGURED", False),
+])
+def test_model_errors_are_safe_and_release_conversation(
+    settings: Settings, failure: str, code: str, retryable: bool,
+) -> None:
+    backend = MockLocalHub()
+    private_error = f"模型异常 {MODEL_SECRET} {JWT_A}"
+
+    def fail(_messages: list[AnyMessage]) -> AIMessage:
+        if failure == "timeout":
+            raise TimeoutError(private_error)
+        if failure == "rate-limit":
+            response = httpx.Response(429, request=httpx.Request("POST", "https://model.test"))
+            raise RateLimitError(private_error, response=response, body=None)
+        raise RuntimeError(private_error)
+
+    if failure == "unconfigured":
+        model = None
+    else:
+        settings.dashscope_api_key = SecretStr(MODEL_SECRET)
+        model = ScriptedModel(fail, AIMessage(content="重试成功。"))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "本轮会失败")
+        event_name, payload = events[-1]
+        assert event_name == "error"
+        assert set(payload) == {"code", "message", "retryable"}
+        assert payload["code"] == code and payload["retryable"] is retryable
+        if failure == "unconfigured":
+            assert "配置" in payload["message"]
+        assert all(secret not in repr(events) for secret in (JWT_A, MODEL_SECRET, "Traceback"))
+        assert [message["role"] for message in client.get(path).json()["messages"]] == ["user"]
+        retry = stream(client, path, headers, "下一轮")
+        if failure == "unconfigured":
+            assert retry[-1] == events[-1]
+        else:
+            assert answer(retry) == "重试成功。"
+
+
+@pytest.mark.parametrize(("upstream", "code", "retryable"), [
+    (401, "SESSION_EXPIRED", False),
+    (500, "LOCALHUB_BAD_RESPONSE", True),
+    (503, "LOCALHUB_UNAVAILABLE", True),
+    ("timeout", "LOCALHUB_TIMEOUT", True),
+])
+def test_midstream_java_error_releases_lock_and_cleans_unanswered_tool_call(
+    settings: Settings, upstream: int | str, code: str, retryable: bool,
+) -> None:
+    backend = MockLocalHub()
+    backend.read_failure = upstream
+    model = ScriptedModel(
+        ask(("list_my_reservations", {})), ask(("list_my_reservations", {})),
+        AIMessage(content="预约查询已恢复。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "查预约")
+        event_name, payload = events[-1]
+        assert event_name == "error"
+        assert payload["code"] == code and payload["retryable"] is retryable
+        assert JWT_A not in repr(events)
+        if upstream == 401:
+            headers = login(client)
+        assert [message["role"] for message in client.get(path).json()["messages"]] == ["user"]
+
+        backend.read_failure = None
+        assert answer(stream(client, path, headers, "再查一次")) == "预约查询已恢复。"
+
+
+def test_malformed_java_datetime_does_not_leak_in_stream_or_checkpoint(settings: Settings) -> None:
+    backend = MockLocalHub()
+    secret = "day3-malformed-java-field-secret"
+    backend.detail_starts_at = f"invalid local timestamp {secret}"
+    model = ScriptedModel(
+        ask(("get_activity_detail", {"activity_id": ACTIVITY_ID})),
+        ask(("get_activity_detail", {"activity_id": ACTIVITY_ID})),
+        AIMessage(content="场次查询已恢复。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "查羽毛球场次")
+        event_name, payload = events[-1]
+        assert event_name == "error" and payload["code"] == "LOCALHUB_BAD_RESPONSE"
+        assert all(name != "activity_cards" for name, _ in events)
+        assert secret not in repr(events)
+        assert [message["role"] for message in client.get(path).json()["messages"]] == ["user"]
+
+        backend.detail_starts_at = START
+        assert answer(stream(client, path, headers, "再查羽毛球场次")) == "场次查询已恢复。"
+        for file in settings.agent_sqlite_path.parent.iterdir():
+            assert secret.encode() not in file.read_bytes(), file.name

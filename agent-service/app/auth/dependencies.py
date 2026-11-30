@@ -33,7 +33,7 @@ def set_session_cookie(
         httponly=True,
         samesite="strict",
         path="/",
-        expires=session.expires_at,
+        expires=session.expires_at, # 持久化 Cookie
         secure=request.url.scheme == "https",
     )
     response.headers.update(NO_STORE)
@@ -49,7 +49,7 @@ def clear_session_cookie(request: Request, response: Response) -> None:
     )
     response.headers.update(NO_STORE)
 
-
+# 会话无效化，先删会话ID，再删Cookie
 def invalid_session(request: Request, session_id: str | None) -> HTTPException:
     if session_id is None:
         return HTTPException(401, "请登录", headers=NO_STORE)
@@ -61,7 +61,7 @@ def invalid_session(request: Request, session_id: str | None) -> HTTPException:
     clear_session_cookie(request, response)
     return HTTPException(401, "登录已失效，请重新登录", headers=dict(response.headers))
 
-
+# 确认Orgin合法性：当前请求资源所在页面的协议和域名
 async def require_allowed_origin(request: Request) -> None:
     settings: Settings = request.app.state.settings
     origin = request.headers.get("origin", "").removesuffix("/")
@@ -69,7 +69,7 @@ async def require_allowed_origin(request: Request) -> None:
     if not origin or origin == "null" or origin not in allowed_origins:
         raise HTTPException(403, "请求来源不受信任", headers=NO_STORE)
 
-
+# 读取Cookie查找内存SessionStore
 async def require_session(request: Request) -> SessionPair:
     session_id = request.cookies.get(SESSION_COOKIE_NAME)
     if not session_id:
@@ -81,10 +81,11 @@ async def require_session(request: Request) -> SessionPair:
     return session_id, session
 
 
+# 校验csrf令牌
 async def require_csrf(
     request: Request,
     session_pair: Annotated[SessionPair, Depends(require_session)],
-    _origin: Annotated[None, Depends(require_allowed_origin)],
+    _origin: Annotated[None, Depends(require_allowed_origin)], # 用于校验Origin
 ) -> SessionPair:
     _, session = session_pair
     token = request.headers.get("X-CSRF-Token", "")
@@ -93,7 +94,7 @@ async def require_csrf(
         raise HTTPException(403, "CSRF 令牌无效", headers=NO_STORE)
     return session_pair
 
-
+# 实时调取Java中的/api/auth/me，确保账号处于正常状态
 async def _authenticate(
     request: Request, response: Response, session_pair: SessionPair
 ) -> AuthenticatedContext:
@@ -107,6 +108,7 @@ async def _authenticate(
         raise
 
     response.headers.update(NO_STORE)
+    
     return AuthenticatedContext(
         session_id=session_id,
         user_id=str(user.id),
@@ -119,6 +121,7 @@ async def _authenticate(
     )
 
 
+# 一般的只读接口(GET)认证
 async def require_authenticated_user(
     request: Request,
     response: Response,
@@ -126,7 +129,7 @@ async def require_authenticated_user(
 ) -> AuthenticatedContext:
     return await _authenticate(request, response, session_pair)
 
-
+# 一般的写接口(POST)认证
 async def require_authenticated_write(
     request: Request,
     response: Response,

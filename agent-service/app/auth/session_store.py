@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 SESSION_COOKIE_NAME = "localhub_agent_session"
 
 
+# dataclass装饰器会自动生成构造器和比较，frozen=True 只读不可改
 @dataclass(frozen=True)
 class AuthSession:
     access_token: str = field(repr=False)

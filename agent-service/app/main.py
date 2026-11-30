@@ -7,7 +7,9 @@ from typing import Literal, TypedDict
 import aiosqlite
 import httpx
 from fastapi import FastAPI, Request, Response
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from app.agent.graph import ChatModel, build_agent_graph
 from app.api import auth, conversations
 from app.auth.session_store import SessionStore
 from app.clients.localhub import LocalHubClient
@@ -46,25 +48,39 @@ def create_app(
     settings: Settings | None = None,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    chat_model: ChatModel | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config = settings if settings is not None else Settings()
         config.agent_sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-        # 启动时创建连接池，关闭服务时统一释放。trust_env=False 回环地址直连本机服务。
-        async with httpx.AsyncClient(
-            base_url=str(config.localhub_base_url),
-            timeout=config.request_timeout_seconds,
-            trust_env=False,
-            transport=transport,
-        ) as client, aiosqlite.connect(config.agent_sqlite_path) as database:
+        # 启动时创建连接池，关闭服务时统一释放。trust_env=False 表示回环地址直连本机服务。
+        async with (
+            httpx.AsyncClient(
+                base_url=str(config.localhub_base_url),
+                timeout=config.request_timeout_seconds,
+                trust_env=False,
+                transport=transport,
+            ) as client,
+            aiosqlite.connect(config.agent_sqlite_path) as database,
+            aiosqlite.connect(config.agent_sqlite_path) as checkpoint_database,
+        ):
             store = ConversationStore(database)
             await store.initialize()
+            # 消息和图检查点共用文件，分别管理连接和事务。
+            async with checkpoint_database.executescript(
+                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;"
+            ):
+                pass
             app.state.settings = config
             app.state.http_client = client
             app.state.session_store = SessionStore()
             app.state.localhub_client = LocalHubClient(client)
             app.state.conversation_store = store
+            app.state.agent_graph = build_agent_graph(
+                AsyncSqliteSaver(checkpoint_database), config, chat_model
+            )
+            app.state.active_conversations = set()
             yield
 
     app = FastAPI(lifespan=lifespan)

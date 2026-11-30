@@ -1,0 +1,60 @@
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Annotated, Literal, TypedDict
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
+
+from app.clients.localhub import LocalHubClient
+
+
+class CandidateActivity(TypedDict):
+    position: int
+    activityId: str
+    title: str
+    venueName: str | None
+    city: str | None
+    district: str | None
+    nextSessionStartTime: str | None
+
+
+class CandidateSession(TypedDict):
+    position: int
+    activityId: str
+    activityTitle: str
+    sessionId: str
+    startsAt: str
+    endsAt: str
+    remainingCapacity: int | None
+
+
+class ActivityCard(TypedDict):
+    activityId: str
+    sessionId: str
+    title: str
+    startsAt: str
+    endsAt: str
+    remainingCapacity: int | None
+
+
+Stage = Literal["working", "reading", "preparing"]
+
+
+@dataclass(frozen=True)
+class AgentRuntimeContext:
+    # 由接口传入，仅供本次图执行，凭据不会进入图状态和模型输入。
+    localhub_client: LocalHubClient
+    access_token: str = field(repr=False)
+    emit_status: Callable[[Stage, str], None] | None = None
+    emit_cards: Callable[[list[ActivityCard]], None] | None = None
+
+
+class AgentState(TypedDict):
+    # 节点只交回新增消息，add_messages 负责按消息 ID 合并。
+    messages: Annotated[list[AnyMessage], add_messages]
+    candidate_activities: list[CandidateActivity]
+    candidate_sessions: list[CandidateSession]
+    tool_rounds: int
+    turn_activity_cards: list[ActivityCard]
+    final_answer: str
+    finish_reason: Literal["completed", "awaiting_confirmation"]

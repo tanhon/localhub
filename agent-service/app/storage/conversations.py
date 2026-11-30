@@ -6,6 +6,7 @@ from typing import Literal, TypedDict
 from uuid import uuid4
 
 import aiosqlite
+import anyio
 
 
 MessageRole = Literal["user", "assistant"]
@@ -48,14 +49,16 @@ def _utc_now() -> str:
 class ConversationStore:
     def __init__(self, connection: aiosqlite.Connection) -> None:
         self._db = connection
-        self._db.row_factory = aiosqlite.Row
+        self._db.row_factory = aiosqlite.Row # 对数据库的数据包装，之后可以像字典一样按列名取值
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         # 普通 SQLite 索引已隐含 rowid，可保证同一时间的消息顺序。
+        # journal_mode 获取或设置控制日志文件如何存储和处理，WAL模式下写操作会先到.wal文件，数据库读写分离
+        # foreign_keys 是否启用外键约束
         async with self._db.executescript("""
             PRAGMA busy_timeout=5000;
-            PRAGMA journal_mode=WAL;
+            PRAGMA journal_mode=WAL; 
             PRAGMA foreign_keys=ON;
 
             CREATE TABLE IF NOT EXISTS conversations (
@@ -88,7 +91,8 @@ class ConversationStore:
                 await self._db.commit()
             except BaseException:
                 # 请求取消时也可能已有 SQL 入队，需要回滚后再释放锁。
-                await self._db.rollback()
+                with anyio.CancelScope(shield=True):
+                    await self._db.rollback()
                 raise
 
     async def create_conversation(self, owner_user_id: str) -> ConversationSummary:
@@ -119,14 +123,24 @@ class ConversationStore:
             )
         return [_summary(row) for row in rows]
 
+    async def owns_conversation(self, conversation_id: str, owner_user_id: str) -> bool:
+        async with self._lock:
+            async with self._db.execute(
+                "SELECT 1 FROM conversations WHERE conversation_id = ? AND owner_user_id = ?",
+                (conversation_id, owner_user_id),
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
     async def get_conversation_detail(
         self, conversation_id: str, owner_user_id: str
     ) -> ConversationDetail | None:
         async with self._lock:
             async with self._db.execute(
                 """
-                SELECT conversation_id, created_at, updated_at FROM conversations
-                WHERE conversation_id = ? AND owner_user_id = ?
+                SELECT conversation_id, created_at, updated_at 
+                FROM conversations
+                WHERE conversation_id = ? 
+                    AND owner_user_id = ?
                 """,
                 (conversation_id, owner_user_id),
             ) as cursor:
@@ -137,7 +151,8 @@ class ConversationStore:
 
             rows = await self._db.execute_fetchall(
                 """
-                SELECT message_id, role, content, created_at FROM conversation_messages
+                SELECT message_id, role, content, created_at 
+                FROM conversation_messages
                 WHERE conversation_id = ?
                 ORDER BY created_at ASC, rowid ASC
                 """,
@@ -155,15 +170,24 @@ class ConversationStore:
         return ConversationDetail(**_summary(conversation), messages=messages)
 
     async def append_message(
-        self, conversation_id: str, owner_user_id: str, role: MessageRole, content: str
+        self,
+        conversation_id: str,
+        owner_user_id: str,
+        role: MessageRole,
+        content: str,
+        *,
+        message_id: str | None = None,
     ) -> MessageItem:
-        message_id = str(uuid4())
+        if message_id is None:
+            message_id = str(uuid4())
         async with self._write_transaction():
             created_at = _utc_now()
             async with self._db.execute(
                 """
-                UPDATE conversations SET updated_at = ?
-                WHERE conversation_id = ? AND owner_user_id = ?
+                UPDATE conversations 
+                SET updated_at = ?
+                WHERE conversation_id = ? 
+                    AND owner_user_id = ?
                 """,
                 (created_at, conversation_id, owner_user_id),
             ) as cursor:

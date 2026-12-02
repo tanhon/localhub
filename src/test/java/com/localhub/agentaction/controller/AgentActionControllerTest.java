@@ -3,7 +3,9 @@ package com.localhub.agentaction.controller;
 import com.localhub.agentaction.domain.AgentActionStatus;
 import com.localhub.agentaction.domain.AgentActionType;
 import com.localhub.agentaction.dto.AgentActionCard;
+import com.localhub.agentaction.dto.AgentActionError;
 import com.localhub.agentaction.dto.AgentActionResponse;
+import com.localhub.agentaction.dto.AgentActionResult;
 import com.localhub.agentaction.dto.PrepareAgentActionRequest;
 import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.auth.support.JwtMvcTestSupport;
@@ -12,6 +14,7 @@ import com.localhub.common.exception.ErrorCode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.http.MediaType;
@@ -20,6 +23,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import java.time.Instant;
 
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -33,9 +37,11 @@ class AgentActionControllerTest extends JwtMvcTestSupport {
 
     private static final String ROOT = "/api/agent-actions";
     private static final String ITEM = ROOT + "/{actionId}";
+    private static final String CONFIRM = ITEM + "/confirm";
     private static final String REJECT = ITEM + "/reject";
     private static final String ACTION_ID = "589a6888-06fe-47a0-b554-c0761fd9d121";
     private static final Instant CREATED_AT = Instant.parse("2026-10-28T02:00:00Z");
+    private static final Instant CONFIRMED_AT = CREATED_AT.plusSeconds(30);
 
     @MockitoBean
     private AgentActionService agentActionService;
@@ -96,6 +102,52 @@ class AgentActionControllerTest extends JwtMvcTestSupport {
                 .andExpect(jsonPath("$.data.status").value("REJECTED"));
     }
 
+    @Test
+    void confirmPassesJwtIdentityAndAuthVersionWithoutRequestBody() throws Exception {
+        when(agentActionService.confirm(jwtUserId(), ACTION_ID, "0"))
+                .thenReturn(snapshot(AgentActionStatus.SUCCEEDED, CONFIRMED_AT, new AgentActionResult(1001L, null), null));
+
+        mockMvc.perform(authenticatedPost(CONFIRM, ACTION_ID).header("X-User-Id", "999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.actionId").value(ACTION_ID))
+                .andExpect(jsonPath("$.data.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.confirmedAt").value(CONFIRMED_AT.toString()))
+                .andExpect(jsonPath("$.data.result.reservationOrderId").value(1001))
+                .andExpect(jsonPath("$.data.error").value(nullValue()));
+
+        verify(agentActionService).confirm(jwtUserId(), ACTION_ID, "0");
+    }
+
+    @Test
+    void confirmSerializesBusinessFailureAsAnOkSnapshot() throws Exception {
+        var error = new AgentActionError("CONFLICT", "场次名额已满");
+        when(agentActionService.confirm(jwtUserId(), ACTION_ID, "0"))
+                .thenReturn(snapshot(AgentActionStatus.FAILED, CONFIRMED_AT, null, error));
+
+        mockMvc.perform(authenticatedPost(CONFIRM, ACTION_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.actionId").value(ACTION_ID))
+                .andExpect(jsonPath("$.data.status").value("FAILED"))
+                .andExpect(jsonPath("$.data.confirmedAt").value(CONFIRMED_AT.toString()))
+                .andExpect(jsonPath("$.data.result").value(nullValue()))
+                .andExpect(jsonPath("$.data.error.code").value(error.code()))
+                .andExpect(jsonPath("$.data.error.message").value(error.message()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ErrorCode.class, names = {"BAD_REQUEST", "UNAUTHORIZED", "NOT_FOUND", "CONFLICT"})
+    void confirmReturnsUnifiedBusinessErrors(ErrorCode errorCode) throws Exception {
+        when(agentActionService.confirm(jwtUserId(), ACTION_ID, "0")).thenThrow(new BusinessException(errorCode));
+
+        mockMvc.perform(authenticatedPost(CONFIRM, ACTION_ID))
+                .andExpect(status().is(errorCode.getCode()))
+                .andExpect(jsonPath("$.code").value(errorCode.getCode()))
+                .andExpect(jsonPath("$.message").value(errorCode.getDefaultMessage()))
+                .andExpect(jsonPath("$.data").value(nullValue()));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "{\"actionType\":\"RESERVE\",\"sessionId\":100}",
@@ -131,13 +183,16 @@ class AgentActionControllerTest extends JwtMvcTestSupport {
     }
 
     @Test
-    void allThreeRoutesRequireBearerAuthentication() throws Exception {
+    void allRoutesRequireBearerAuthentication() throws Exception {
         mockMvc.perform(post(ROOT).contentType(MediaType.APPLICATION_JSON).content("""
                         {"prepareRequestId":"one","actionType":"RESERVE","sessionId":100}
                         """))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(401));
         mockMvc.perform(get(ITEM, ACTION_ID))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(401));
+        mockMvc.perform(post(CONFIRM, ACTION_ID))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(401));
         mockMvc.perform(post(REJECT, ACTION_ID))
@@ -148,9 +203,14 @@ class AgentActionControllerTest extends JwtMvcTestSupport {
     }
 
     private AgentActionResponse snapshot(AgentActionStatus state) {
+        return snapshot(state, null, null, null);
+    }
+
+    private AgentActionResponse snapshot(AgentActionStatus state, Instant confirmedAt,
+                                         AgentActionResult result, AgentActionError error) {
         var card = new AgentActionCard(20L, "城市音乐会", "文化中心",
                 CREATED_AT.plusSeconds(3600), CREATED_AT.plusSeconds(7200), 1, "确认前不锁定名额");
         return new AgentActionResponse(ACTION_ID, AgentActionType.RESERVE, 100L, null, state,
-                CREATED_AT.plusSeconds(300), null, CREATED_AT, card, null, null);
+                CREATED_AT.plusSeconds(300), confirmedAt, CREATED_AT, card, result, error);
     }
 }

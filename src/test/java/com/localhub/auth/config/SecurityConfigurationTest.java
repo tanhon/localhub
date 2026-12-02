@@ -104,6 +104,7 @@ class SecurityConfigurationTest {
     private static final Instant NOW = Instant.parse("2026-10-28T02:00:00Z");
     private static final String TEST_SECRET = newSecret();
     private static final String PRIVATE_PATH = "/api/reservations";
+    private static final String ACTION_ID = "2324d2db-42bf-489f-8548-b907cb8066d8";
 
     @Autowired
     private MockMvc mockMvc;
@@ -454,6 +455,19 @@ class SecurityConfigurationTest {
         verifyNoInteractions(accountVersions);
     }
 
+    @Test
+    void agentActionConfirmUsesTransactionalDecoder() throws Exception {
+        String token = sign(jwtEncoder, claims().claim("auth_version", "19"));
+
+        mockMvc.perform(post("/api/agent-actions/{actionId}/confirm", ACTION_ID)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                .andExpect(status().isOk());
+
+        verify(tokenRevocationService).isRevoked(anyString());
+        verifyNoInteractions(accountVersions);
+        verify(agentActionService).confirm(7L, ACTION_ID, "19");
+    }
+
     @ParameterizedTest
     @CsvSource({"GET,/api/reservations", "POST,/api/hot-sessions/1/commands",
             "POST,/api/notifications/1/read", "POST,/api/admin/activities",
@@ -470,7 +484,7 @@ class SecurityConfigurationTest {
     @ParameterizedTest
     @CsvSource({"GET,/api/agent-actions", "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8",
             "GET,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/reject",
-            "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/confirm",
+            "GET,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/confirm",
             "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/reject/extra"})
     void agentActions_shouldDenyUnlistedMethodsAndPaths(String method, String path) throws Exception {
         when(accountVersions.selectEnabledAuthVersion(7L)).thenReturn(0L);

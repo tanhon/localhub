@@ -55,4 +55,26 @@ public interface AgentActionMapper {
             """)
     int updatePendingStatus(@Param("id") String id, @Param("userId") long userId,
                             @Param("status") AgentActionStatus status, @Param("now") LocalDateTime now);
+
+    /** 保存待确认操作的成功结果 */
+    @Update("""
+            UPDATE agent_action
+            SET status = 'SUCCEEDED', result_json = #{resultJson}, error_code = NULL, error_message = NULL,
+                confirmed_at = #{confirmedAt}, updated_at = #{now}
+            WHERE id = #{id} AND user_id = #{userId} AND status = 'PENDING'
+            """)
+    int markSucceeded(@Param("id") String id, @Param("userId") long userId,
+                      @Param("resultJson") String resultJson, @Param("confirmedAt") LocalDateTime confirmedAt,
+                      @Param("now") LocalDateTime now);
+
+    /** 保存待确认操作的确定性业务失败 */
+    @Update("""
+            UPDATE agent_action
+            SET status = 'FAILED', result_json = NULL, error_code = #{errorCode}, error_message = #{errorMessage},
+                confirmed_at = #{confirmedAt}, updated_at = #{now}
+            WHERE id = #{id} AND user_id = #{userId} AND status = 'PENDING'
+            """)
+    int markFailed(@Param("id") String id, @Param("userId") long userId,
+                   @Param("errorCode") String errorCode, @Param("errorMessage") String errorMessage,
+                   @Param("confirmedAt") LocalDateTime confirmedAt, @Param("now") LocalDateTime now);
 }

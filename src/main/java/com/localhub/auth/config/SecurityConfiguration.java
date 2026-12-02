@@ -85,7 +85,8 @@ public class SecurityConfiguration {
                 paths.matcher(HttpMethod.POST, "/api/reservations"),
                 paths.matcher(HttpMethod.POST, "/api/reservations/{id}/cancel"),
                 paths.matcher(HttpMethod.POST, "/api/waitlists"),
-                paths.matcher(HttpMethod.POST, "/api/waitlists/{id}/cancel"));
+                paths.matcher(HttpMethod.POST, "/api/waitlists/{id}/cancel"),
+                paths.matcher(HttpMethod.POST, "/api/agent-actions/{actionId}/confirm"));
         var standard = jwtManager(jwtDecoder, jwtAuthenticationConverter);
         var transactional = jwtManager(jwtDecoder::decodeForTransactionalWrite, jwtAuthenticationConverter);
         var defaultBearerResolver = new DefaultBearerTokenResolver();

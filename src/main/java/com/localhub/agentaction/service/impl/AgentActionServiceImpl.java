@@ -16,9 +16,13 @@ import com.localhub.agentaction.dto.AgentActionResult;
 import com.localhub.agentaction.dto.PrepareAgentActionRequest;
 import com.localhub.agentaction.mapper.AgentActionMapper;
 import com.localhub.agentaction.service.AgentActionService;
+import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.reservation.dto.CreateReservationRequest;
+import com.localhub.reservation.dto.ReservationResponse;
 import com.localhub.reservation.mapper.ReservationOrderMapper;
+import com.localhub.reservation.service.ReservationService;
 import com.localhub.venue.mapper.VenueMapper;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,7 +41,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 
-/** 维护 Agent 操作账本中的准备和拒绝状态 */
+/** 维护 Agent 操作账本及普通预约的确认结果 */
 @Service
 public class AgentActionServiceImpl implements AgentActionService {
     private final AgentActionMapper agentActionMapper;
@@ -46,6 +50,8 @@ public class AgentActionServiceImpl implements AgentActionService {
     private final VenueMapper venueMapper;
     private final ReservationOrderMapper reservationOrderMapper;
     private final WaitlistEntryMapper waitlistEntryMapper;
+    private final ReservationService reservationService;
+    private final AccountWriteGuard accountWriteGuard;
     private final JsonMapper json;
     private final Clock clock;
     private final TransactionTemplate writeTransaction;
@@ -60,6 +66,8 @@ public class AgentActionServiceImpl implements AgentActionService {
             VenueMapper venueMapper,
             ReservationOrderMapper reservationOrderMapper,
             WaitlistEntryMapper waitlistEntryMapper,
+            ReservationService reservationService,
+            AccountWriteGuard accountWriteGuard,
             JsonMapper json,
             Clock clock,
             PlatformTransactionManager transactionManager,
@@ -72,6 +80,8 @@ public class AgentActionServiceImpl implements AgentActionService {
         this.venueMapper = venueMapper;
         this.reservationOrderMapper = reservationOrderMapper;
         this.waitlistEntryMapper = waitlistEntryMapper;
+        this.reservationService = reservationService;
+        this.accountWriteGuard = accountWriteGuard;
         this.json = json;
         this.clock = clock;
         this.writeTransaction = new TransactionTemplate(transactionManager);
@@ -143,6 +153,130 @@ public class AgentActionServiceImpl implements AgentActionService {
             case EXPIRED_NOW -> throw new BusinessException(ErrorCode.CONFLICT, "操作已过期");
             case CONFLICT -> throw new BusinessException(ErrorCode.CONFLICT, "当前操作状态不允许拒绝");
         };
+    }
+
+    @Override
+    public AgentActionResponse confirm(long userId, String actionId, String authVersion) {
+        String id = canonicalActionId(actionId);
+        ConfirmOutcome outcome;
+
+        try {
+            outcome = writeTransaction.execute(status -> confirmLocked(userId, id, authVersion));
+        } catch (BusinessException exception) {
+            if (!isDeterministicFailure(exception)) {
+                throw exception;
+            }
+
+            // 预约失败已回滚，重新锁定账本后才能判断是否写入失败结果。
+            outcome = writeTransaction.execute(status -> recordFailure(userId, id, authVersion, exception));
+        }
+
+        return switch (outcome.decision()) {
+            case SNAPSHOT -> toResponse(outcome.action());
+            case NOT_FOUND -> throw new BusinessException(ErrorCode.NOT_FOUND, "操作记录不存在");
+            case CONFLICT -> throw new BusinessException(ErrorCode.CONFLICT, "当前操作状态不允许确认");
+            case EXPIRED_NOW -> throw new BusinessException(ErrorCode.CONFLICT, "操作已过期");
+            case UNSUPPORTED_TYPE -> throw new BusinessException(ErrorCode.BAD_REQUEST, "当前版本暂不支持确认该操作类型");
+        };
+    }
+
+    private ConfirmOutcome confirmLocked(long userId, String id, String authVersion) {
+        AgentAction action = agentActionMapper.selectOwnedForUpdate(id, userId);
+
+        if (action == null || action.getStatus() != AgentActionStatus.PENDING) {
+            accountWriteGuard.requireCurrent(userId, authVersion);
+            return confirmNonPending(action);
+        }
+
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+        if (!now.isBefore(action.getExpiresAt().toInstant(ZoneOffset.UTC))) {
+            accountWriteGuard.requireCurrent(userId, authVersion);
+            if (agentActionMapper.updatePendingStatus(id, userId, AgentActionStatus.EXPIRED,
+                    LocalDateTime.ofInstant(now, ZoneOffset.UTC)) != 1) {
+                throw new IllegalStateException("已锁定的待确认操作未能更新");
+            }
+            return new ConfirmOutcome(ConfirmDecision.EXPIRED_NOW, null);
+        }
+
+        if (action.getActionType() != AgentActionType.RESERVE) {
+            accountWriteGuard.requireCurrent(userId, authVersion);
+            return new ConfirmOutcome(ConfirmDecision.UNSUPPORTED_TYPE, null);
+        }
+
+        // 预约服务按活动、场次、账号的顺序加锁并复核账号版本。
+        ReservationResponse reservation = reservationService.createReservation(
+                userId, new CreateReservationRequest(action.getSessionId()), authVersion);
+        String resultJson = json.writeValueAsString(new AgentActionResult(reservation.id(), null));
+        LocalDateTime confirmedAt = nowUtc();
+        if (agentActionMapper.markSucceeded(id, userId, resultJson, confirmedAt, confirmedAt) != 1) {
+            throw new IllegalStateException("已锁定的待确认操作未能保存成功结果");
+        }
+
+        action.setStatus(AgentActionStatus.SUCCEEDED);
+        action.setResultJson(resultJson);
+        action.setErrorCode(null);
+        action.setErrorMessage(null);
+        action.setConfirmedAt(confirmedAt);
+        action.setUpdatedAt(confirmedAt);
+        return new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
+    }
+
+    private ConfirmOutcome recordFailure(long userId, String id, String authVersion, BusinessException exception) {
+        AgentAction action = agentActionMapper.selectOwnedForUpdate(id, userId);
+        accountWriteGuard.requireCurrent(userId, authVersion);
+
+        if (action == null || action.getStatus() != AgentActionStatus.PENDING) {
+            return confirmNonPending(action);
+        }
+
+        String errorCode = exception.getErrorCode().name();
+        String errorMessage = truncateErrorMessage(exception);
+        LocalDateTime confirmedAt = nowUtc();
+        if (agentActionMapper.markFailed(id, userId, errorCode, errorMessage, confirmedAt, confirmedAt) != 1) {
+            throw new IllegalStateException("已锁定的待确认操作未能保存失败结果");
+        }
+
+        action.setStatus(AgentActionStatus.FAILED);
+        action.setResultJson(null);
+        action.setErrorCode(errorCode);
+        action.setErrorMessage(errorMessage);
+        action.setConfirmedAt(confirmedAt);
+        action.setUpdatedAt(confirmedAt);
+        return new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
+    }
+
+    private static ConfirmOutcome confirmNonPending(AgentAction action) {
+        if (action == null) {
+            return new ConfirmOutcome(ConfirmDecision.NOT_FOUND, null);
+        }
+
+        return switch (action.getStatus()) {
+            case SUCCEEDED, FAILED -> new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
+            default -> new ConfirmOutcome(ConfirmDecision.CONFLICT, null);
+        };
+    }
+
+    private static boolean isDeterministicFailure(BusinessException exception) {
+        ErrorCode code = exception.getErrorCode();
+        return code == ErrorCode.CONFLICT || code == ErrorCode.NOT_FOUND;
+    }
+
+    private static String truncateErrorMessage(BusinessException exception) {
+        String message = exception.getMessage();
+        if (message == null || message.isBlank()) {
+            return exception.getErrorCode().getDefaultMessage();
+        }
+
+        int limit = 255;
+        if (message.length() <= limit) {
+            return message;
+        }
+        int end = Character.isHighSurrogate(message.charAt(limit - 1)) ? limit - 1 : limit;
+        return message.substring(0, end);
+    }
+
+    private LocalDateTime nowUtc() {
+        return LocalDateTime.ofInstant(clock.instant().truncatedTo(ChronoUnit.MILLIS), ZoneOffset.UTC);
     }
 
     private static void validateActionType(PrepareAgentActionRequest request) {
@@ -348,5 +482,10 @@ public class AgentActionServiceImpl implements AgentActionService {
     private enum RejectDecision { NOT_FOUND, REJECTED, EXPIRED_NOW, CONFLICT }
 
     private record RejectOutcome(RejectDecision decision, AgentAction action) {
+    }
+
+    private enum ConfirmDecision { SNAPSHOT, NOT_FOUND, CONFLICT, EXPIRED_NOW, UNSUPPORTED_TYPE }
+
+    private record ConfirmOutcome(ConfirmDecision decision, AgentAction action) {
     }
 }

@@ -42,8 +42,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -54,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -249,6 +252,196 @@ class AgentActionIT {
         }
     }
 
+    @Test
+    void confirmCreatesReservationAndReturnsPersistedSnapshotOnRetry() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "ordinary-confirm");
+
+        Instant before = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+        JsonNode snapshot = confirm(bearer, actionId);
+        Instant after = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+
+        assertPersistedReservation(snapshot, userId);
+        Instant confirmedAt = Instant.parse(snapshot.path("confirmedAt").asString());
+        assertFalse(confirmedAt.isBefore(before));
+        assertFalse(confirmedAt.isAfter(after));
+        assertEquals(1, remainingCapacity());
+        assertEquals(snapshot, confirm(bearer, actionId));
+        assertEquals(1, orderCount());
+        assertEquals(1, remainingCapacity());
+    }
+
+    @Test
+    void eightConcurrentConfirmsReturnOneSucceededSnapshot() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "concurrent-confirm");
+
+        List<JsonNode> snapshots = concurrentConfirms(
+                Collections.nCopies(8, bearer), Collections.nCopies(8, actionId));
+
+        JsonNode first = snapshots.getFirst();
+        assertPersistedReservation(first, userId);
+        for (JsonNode snapshot : snapshots) {
+            assertEquals(first, snapshot);
+        }
+        assertEquals(1, orderCount());
+        assertEquals(1, remainingCapacity());
+    }
+
+    @Test
+    void concurrentConfirmsForLastSeatPersistOneSuccessAndOneFailure() throws Exception {
+        jdbc.update("UPDATE activity_session SET capacity = 1, remaining_capacity = 1 WHERE id = ?", sessionId);
+        List<Long> users = List.of(userId, otherUserId);
+        List<String> bearers = List.of(bearer(userId, 0L), bearer(otherUserId, 0L));
+        List<String> actions = List.of(prepareReserve(bearers.get(0), "last-seat"),
+                prepareReserve(bearers.get(1), "last-seat"));
+
+        List<JsonNode> snapshots = concurrentConfirms(bearers, actions);
+
+        assertEquals(1L, snapshots.stream().filter(snapshot -> "SUCCEEDED".equals(snapshot.path("status").asString()))
+                .count());
+        for (int i = 0; i < snapshots.size(); i++) {
+            JsonNode snapshot = snapshots.get(i);
+            assertEquals(actions.get(i), snapshot.path("actionId").asString());
+            if ("SUCCEEDED".equals(snapshot.path("status").asString())) {
+                assertPersistedReservation(snapshot, users.get(i));
+            } else {
+                assertPersistedFailure(snapshot);
+                assertEquals(snapshot, confirm(bearers.get(i), actions.get(i)));
+            }
+        }
+        assertEquals(1, orderCount());
+        assertEquals(0, remainingCapacity());
+    }
+
+    @Test
+    void confirmPersistsFailureWhenSessionSwitchesToHotMode() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "hot-mode-confirm");
+        switchToHotMode();
+
+        JsonNode snapshot = confirm(bearer, actionId);
+
+        assertEquals(actionId, snapshot.path("actionId").asString());
+        assertPersistedFailure(snapshot);
+        assertTrue(snapshot.path("error").path("message").asString().contains("热点模式"));
+        assertEquals(0, orderCount());
+        assertEquals(2, remainingCapacity());
+    }
+
+    @Test
+    void staleJwtCannotConfirmPendingExpiredMissingOrOtherUsersActions() throws Exception {
+        String staleBearer = bearer(userId, 0L);
+        String pending = prepareReserve(staleBearer, "stale-pending-confirm");
+        String expired = prepareReserve(staleBearer, "stale-expired-confirm");
+        String other = prepareReserve(bearer(otherUserId, 0L), "stale-other-confirm");
+        jdbc.update("UPDATE agent_action SET expires_at = created_at WHERE id = ?", expired);
+        changePassword();
+
+        for (String actionId : List.of(pending, expired, UUID.randomUUID().toString(), other)) {
+            assertUnauthorizedConfirm(staleBearer, actionId);
+        }
+
+        for (String actionId : List.of(pending, expired, other)) {
+            assertEquals("PENDING", storedStatus(actionId));
+            assertNull(storedConfirmedAt(actionId));
+        }
+        assertEquals(0, orderCount());
+        assertEquals(2, remainingCapacity());
+    }
+
+    @Test
+    void staleJwtCannotReadSucceededSnapshot() throws Exception {
+        String staleBearer = bearer(userId, 0L);
+        String actionId = prepareReserve(staleBearer, "stale-succeeded-confirm");
+        JsonNode original = confirm(staleBearer, actionId);
+        assertEquals("SUCCEEDED", original.path("status").asString());
+        changePassword();
+
+        assertUnauthorizedConfirm(staleBearer, actionId);
+
+        assertEquals(original, confirm(bearer(userId, 1L), actionId));
+        assertEquals(1, orderCount());
+    }
+
+    @Test
+    void staleJwtCannotPersistFailureWhenSessionSwitchesToHotMode() throws Exception {
+        String staleBearer = bearer(userId, 0L);
+        String actionId = prepareReserve(staleBearer, "stale-hot-confirm");
+        switchToHotMode();
+        changePassword();
+
+        assertUnauthorizedConfirm(staleBearer, actionId);
+
+        assertEquals("PENDING", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, orderCount());
+        assertEquals(2, remainingCapacity());
+    }
+
+    @Test
+    void confirmHidesOtherUsersAction() throws Exception {
+        String actionId = prepareReserve(bearer(userId, 0L), "confirm-owner-only");
+
+        mvc.perform(confirmRequest(bearer(otherUserId, 0L), actionId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("操作记录不存在"));
+
+        assertEquals("PENDING", storedStatus(actionId));
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void confirmCommitsExpiryBeforeReturningConflict() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "confirm-expiry");
+        jdbc.update("UPDATE agent_action SET expires_at = created_at WHERE id = ?", actionId);
+
+        mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("操作已过期"));
+
+        assertEquals("EXPIRED", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void confirmReturnsConflictForRejectedAction() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "rejected-confirm");
+        mvc.perform(post(PATH + "/{actionId}/reject", actionId).header(HttpHeaders.AUTHORIZATION, bearer))
+                .andExpect(status().isOk());
+
+        mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("当前操作状态不允许确认"));
+
+        assertEquals("REJECTED", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void confirmLeavesJoinWaitlistActionPending() throws Exception {
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
+        String bearer = bearer(userId, 0L);
+        var response = mvc.perform(prepareRequest(bearer, "join-waitlist-confirm", sessionId, "JOIN_WAITLIST"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("PENDING"))
+                .andReturn().getResponse();
+        String actionId = json.readTree(response.getContentAsByteArray()).path("data").path("actionId").asString();
+
+        mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("当前版本暂不支持确认该操作类型"));
+
+        assertEquals("PENDING", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM waitlist_entry WHERE session_id = ?", Integer.class, sessionId));
+    }
+
     private long insertUser(String name, String passwordHash) {
         return insert("INSERT INTO app_user (email, password_hash, display_name) VALUES (?, ?, ?)",
                 name + "@example.com", passwordHash, name);
@@ -287,9 +480,109 @@ class AgentActionIT {
     }
 
     private MockHttpServletRequestBuilder prepareRequest(String bearer, String requestId, long id) {
+        return prepareRequest(bearer, requestId, id, "RESERVE");
+    }
+
+    private MockHttpServletRequestBuilder prepareRequest(String bearer, String requestId, long id, String actionType) {
         return post(PATH).header(HttpHeaders.AUTHORIZATION, bearer).contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(Map.of(
-                        "prepareRequestId", requestId, "actionType", "RESERVE", "sessionId", id)));
+                        "prepareRequestId", requestId, "actionType", actionType, "sessionId", id)));
+    }
+
+    private String prepareReserve(String bearer, String requestId) throws Exception {
+        return prepare(bearer, requestId, sessionId).path("actionId").asString();
+    }
+
+    private MockHttpServletRequestBuilder confirmRequest(String bearer, String actionId) {
+        return post(PATH + "/{actionId}/confirm", actionId).header(HttpHeaders.AUTHORIZATION, bearer);
+    }
+
+    private JsonNode confirm(String bearer, String actionId) throws Exception {
+        var response = mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).path("data");
+    }
+
+    private List<JsonNode> concurrentConfirms(List<String> bearers, List<String> actionIds) throws Exception {
+        int requests = actionIds.size();
+        var start = new CyclicBarrier(requests);
+        List<Callable<JsonNode>> tasks = new ArrayList<>();
+        for (int i = 0; i < requests; i++) {
+            String bearer = bearers.get(i);
+            String actionId = actionIds.get(i);
+            tasks.add(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return confirm(bearer, actionId);
+            });
+        }
+
+        try (var executor = Executors.newFixedThreadPool(requests)) {
+            var responses = executor.invokeAll(tasks, 20, TimeUnit.SECONDS);
+            List<JsonNode> snapshots = new ArrayList<>();
+            for (var response : responses) {
+                snapshots.add(response.get());
+            }
+            return snapshots;
+        }
+    }
+
+    private void assertUnauthorizedConfirm(String bearer, String actionId) throws Exception {
+        mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(401))
+                .andExpect(jsonPath("$.data").doesNotExist());
+    }
+
+    private void assertPersistedReservation(JsonNode snapshot, long ownerId) {
+        assertEquals("SUCCEEDED", snapshot.path("status").asString());
+        assertPersistedConfirmation(snapshot);
+        long orderId = snapshot.path("result").path("reservationOrderId").asLong();
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM reservation_order
+                WHERE id = ? AND session_id = ? AND user_id = ? AND status = 'CONFIRMED'
+                """, Integer.class, orderId, sessionId, ownerId));
+    }
+
+    private void assertPersistedFailure(JsonNode snapshot) {
+        assertEquals("FAILED", snapshot.path("status").asString());
+        assertEquals("CONFLICT", snapshot.path("error").path("code").asString());
+        assertPersistedConfirmation(snapshot);
+        var stored = jdbc.queryForMap("SELECT result_json, error_code, error_message FROM agent_action WHERE id = ?",
+                snapshot.path("actionId").asString());
+        assertNull(stored.get("result_json"));
+        assertEquals("CONFLICT", stored.get("error_code"));
+        assertEquals(snapshot.path("error").path("message").asString(), stored.get("error_message"));
+    }
+
+    private void assertPersistedConfirmation(JsonNode snapshot) {
+        String actionId = snapshot.path("actionId").asString();
+        assertEquals(snapshot.path("status").asString(), storedStatus(actionId));
+        Instant confirmedAt = Instant.parse(snapshot.path("confirmedAt").asString());
+        assertEquals(LocalDateTime.ofInstant(confirmedAt, ZoneOffset.UTC), storedConfirmedAt(actionId));
+    }
+
+    private LocalDateTime storedConfirmedAt(String actionId) {
+        return jdbc.queryForObject("SELECT confirmed_at FROM agent_action WHERE id = ?", LocalDateTime.class, actionId);
+    }
+
+    private int orderCount() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM reservation_order WHERE session_id = ?", Integer.class, sessionId);
+    }
+
+    private int remainingCapacity() {
+        return jdbc.queryForObject("SELECT remaining_capacity FROM activity_session WHERE id = ?", Integer.class, sessionId);
+    }
+
+    private void changePassword() {
+        jdbc.update("UPDATE app_user SET password_hash = ? WHERE id = ?",
+                passwordEncoder.encode("AgentAction-IT-Changed"), userId);
+        assertEquals(1L, jdbc.queryForObject("SELECT auth_version FROM app_user WHERE id = ?", Long.class, userId));
+    }
+
+    private void switchToHotMode() {
+        jdbc.update("INSERT INTO hot_session_control (session_id, phase) VALUES (?, 'READY')", sessionId);
     }
 
     private String storedStatus(String actionId) {

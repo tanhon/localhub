@@ -10,11 +10,19 @@ import com.localhub.agentaction.domain.AgentAction;
 import com.localhub.agentaction.domain.AgentActionStatus;
 import com.localhub.agentaction.domain.AgentActionType;
 import com.localhub.agentaction.dto.AgentActionCard;
+import com.localhub.agentaction.dto.AgentActionError;
+import com.localhub.agentaction.dto.AgentActionResponse;
+import com.localhub.agentaction.dto.AgentActionResult;
 import com.localhub.agentaction.dto.PrepareAgentActionRequest;
 import com.localhub.agentaction.mapper.AgentActionMapper;
+import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.reservation.domain.ReservationStatus;
+import com.localhub.reservation.dto.CreateReservationRequest;
+import com.localhub.reservation.dto.ReservationResponse;
 import com.localhub.reservation.mapper.ReservationOrderMapper;
+import com.localhub.reservation.service.ReservationService;
 import com.localhub.venue.domain.Venue;
 import com.localhub.venue.mapper.VenueMapper;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
@@ -23,12 +31,17 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -43,18 +56,23 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static com.localhub.agentaction.domain.AgentActionStatus.EXPIRED;
+import static com.localhub.agentaction.domain.AgentActionStatus.FAILED;
 import static com.localhub.agentaction.domain.AgentActionStatus.PENDING;
 import static com.localhub.agentaction.domain.AgentActionStatus.REJECTED;
+import static com.localhub.agentaction.domain.AgentActionStatus.SUCCEEDED;
 import static com.localhub.agentaction.domain.AgentActionType.JOIN_WAITLIST;
 import static com.localhub.agentaction.domain.AgentActionType.RESERVE;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -74,12 +92,15 @@ class AgentActionServiceImplTest {
     private static final int LOW_CAPACITY_THRESHOLD = 5;
     private static final String REQUEST_ID = "request-42";
     private static final String ACTION_ID = "589a6888-06fe-47a0-b554-c0761fd9d121";
+    private static final String AUTH_VERSION = "7";
+    private static final long RESERVATION_ID = 88L;
     private static final Instant NOW = Instant.parse("2026-12-02T02:00:00.123456789Z");
     private static final Instant STORED_NOW = NOW.truncatedTo(ChronoUnit.MILLIS);
     private static final Clock CLOCK = Clock.fixed(NOW, ZoneId.of("Asia/Shanghai"));
     private static final LocalDateTime BUSINESS_NOW = LocalDateTime.now(CLOCK);
     private static final LocalDateTime UPDATED_AT = utc(STORED_NOW);
     private static final PrepareAgentActionRequest RESERVE_REQUEST = request(RESERVE);
+    private static final CreateReservationRequest RESERVATION_REQUEST = new CreateReservationRequest(SESSION_ID);
 
     @Mock
     private AgentActionMapper actions;
@@ -94,9 +115,15 @@ class AgentActionServiceImplTest {
     @Mock
     private WaitlistEntryMapper waitlist;
     @Mock
+    private ReservationService reservationService;
+    @Mock
+    private AccountWriteGuard accountWriteGuard;
+    @Mock
     private PlatformTransactionManager transactions;
     @Mock
     private TransactionStatus transaction;
+    @Mock
+    private TransactionStatus failureTransaction;
 
     private final JsonMapper json = JsonMapper.builder().build();
     private AgentActionServiceImpl service;
@@ -104,7 +131,8 @@ class AgentActionServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new AgentActionServiceImpl(actions, sessions, activities, venues,
-                reservations, waitlist, json, CLOCK, transactions, TTL_SECONDS, LOW_CAPACITY_THRESHOLD);
+                reservations, waitlist, reservationService, accountWriteGuard,
+                json, CLOCK, transactions, TTL_SECONDS, LOW_CAPACITY_THRESHOLD);
     }
 
     @ParameterizedTest
@@ -402,18 +430,21 @@ class AgentActionServiceImplTest {
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = {"bad-id", "1-1-1-1-1", "589a688806fe47a0b554c0761fd9d121"})
-    void getAndRejectRefuseMalformedUuidBeforeAnyLookup(String id) {
+    void getRejectAndConfirmRefuseMalformedUuidBeforeAnyLookup(String id) {
         var getError = assertThrows(BusinessException.class, () -> service.get(USER_ID, id));
         var rejectError = assertThrows(BusinessException.class, () -> service.reject(USER_ID, id));
+        var confirmError = assertThrows(BusinessException.class, () -> service.confirm(USER_ID, id, AUTH_VERSION));
 
         assertAll(
                 () -> assertEquals(ErrorCode.BAD_REQUEST, getError.getErrorCode()),
                 () -> assertEquals("操作ID格式不正确", getError.getMessage()),
                 () -> assertEquals(ErrorCode.BAD_REQUEST, rejectError.getErrorCode()),
-                () -> assertEquals("操作ID格式不正确", rejectError.getMessage())
+                () -> assertEquals("操作ID格式不正确", rejectError.getMessage()),
+                () -> assertEquals(ErrorCode.BAD_REQUEST, confirmError.getErrorCode()),
+                () -> assertEquals("操作ID格式不正确", confirmError.getMessage())
         );
 
-        verifyNoInteractions(actions, transactions);
+        verifyNoInteractions(actions, transactions, accountWriteGuard, reservationService);
     }
 
     @Test
@@ -508,6 +539,304 @@ class AgentActionServiceImplTest {
         verify(actions).selectOwnedForUpdate(ACTION_ID, USER_ID);
         verifyNoMoreInteractions(actions);
         verify(transactions).commit(transaction);
+    }
+
+    @Test
+    void confirmCommitsReservationAndSuccessSnapshotInTheSameTransaction() {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION))
+                .thenReturn(new ReservationResponse(RESERVATION_ID, SESSION_ID,
+                        ReservationStatus.CONFIRMED, BUSINESS_NOW, null));
+        var result = new AgentActionResult(RESERVATION_ID, null);
+        String resultJson = json.writeValueAsString(result);
+        when(actions.markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID.toUpperCase(Locale.ROOT), AUTH_VERSION);
+
+        var order = inOrder(actions, transactions, reservationService);
+        verifyConfirmLock(order);
+        order.verify(reservationService).createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION);
+        order.verify(actions).markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT);
+        order.verify(transactions).commit(transaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService);
+        verifyNoInteractions(accountWriteGuard);
+        assertAll(
+                () -> assertEquals(ACTION_ID, response.actionId()),
+                () -> assertEquals(SUCCEEDED, response.status()),
+                () -> assertEquals(result, response.result()),
+                () -> assertNull(response.error()),
+                () -> assertEquals(STORED_NOW, response.confirmedAt()),
+                () -> assertEquals(UPDATED_AT, row.getUpdatedAt())
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("deterministicReservationFailures")
+    void confirmRecordsDeterministicFailureOnlyAfterTheExecutionTransactionRollsBack(
+            ErrorCode code, String message, String storedMessage) {
+        var locked = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        reservationFailsThenRereads(locked, new BusinessException(code, message));
+        when(actions.markFailed(ACTION_ID, USER_ID, code.name(), storedMessage, UPDATED_AT, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        var order = verifyPhaseBGuard();
+        order.verify(actions).markFailed(ACTION_ID, USER_ID, code.name(), storedMessage, UPDATED_AT, UPDATED_AT);
+        order.verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+        assertAll(
+                () -> assertEquals(FAILED, response.status()),
+                () -> assertEquals(new AgentActionError(code.name(), storedMessage), response.error()),
+                () -> assertNull(response.result()),
+                () -> assertEquals(STORED_NOW, response.confirmedAt()),
+                () -> assertEquals(UPDATED_AT, locked.getUpdatedAt())
+        );
+    }
+
+    private static Stream<Arguments> deterministicReservationFailures() {
+        String maxMessage = "名".repeat(255);
+        return Stream.of(
+                Arguments.of(ErrorCode.CONFLICT, "场次名额不足", "场次名额不足"),
+                Arguments.of(ErrorCode.NOT_FOUND, "场次已删除", "场次已删除"),
+                Arguments.of(ErrorCode.CONFLICT, maxMessage + "额", maxMessage),
+                Arguments.of(ErrorCode.CONFLICT, null, ErrorCode.CONFLICT.getDefaultMessage()),
+                Arguments.of(ErrorCode.NOT_FOUND, "  ", ErrorCode.NOT_FOUND.getDefaultMessage())
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("unresolvedReservationFailures")
+    void confirmPropagatesOtherFailuresWithoutOpeningTheFailureTransaction(RuntimeException failure) {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(RuntimeException.class, () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        var order = inOrder(actions, transactions, reservationService);
+        verifyConfirmLock(order);
+        order.verify(reservationService).createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION);
+        order.verify(transactions).rollback(transaction);
+        verify(transactions).getTransaction(any());
+        verifyNoMoreInteractions(actions, transactions, reservationService);
+        verifyNoInteractions(accountWriteGuard);
+        assertEquals(PENDING, row.getStatus());
+        assertNull(row.getConfirmedAt());
+    }
+
+    private static Stream<RuntimeException> unresolvedReservationFailures() {
+        return Stream.of(
+                new BusinessException(ErrorCode.UNAUTHORIZED),
+                new BusinessException(ErrorCode.SERVICE_UNAVAILABLE),
+                new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR),
+                new BusinessException(ErrorCode.BAD_REQUEST),
+                new BusinessException(ErrorCode.FORBIDDEN),
+                new DataAccessResourceFailureException("connection unavailable"),
+                new CannotAcquireLockException("cannot acquire session lock")
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"SUCCEEDED", "FAILED"})
+    void confirmPhaseBReturnsTheFirstCommittedExecutionSnapshot(AgentActionStatus status) {
+        var winner = executedAction(status);
+        reservationFailsThenRereads(winner, new BusinessException(ErrorCode.CONFLICT, "本次预约未成功"));
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertExecutedSnapshot(status, response);
+        verifyPhaseBGuard().verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"REJECTED", "EXPIRED", "EXECUTING", "UNKNOWN"})
+    void confirmPhaseBRefusesOtherStatesWithoutOverwritingThem(AgentActionStatus status) {
+        var winner = storedAction(status, STORED_NOW.plusSeconds(1));
+        reservationFailsThenRereads(winner, new BusinessException(ErrorCode.CONFLICT));
+
+        assertConfirmFailure(ErrorCode.CONFLICT, "当前操作状态不允许确认");
+
+        assertEquals(status, winner.getStatus());
+        verifyPhaseBGuard().verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+    }
+
+    @Test
+    void confirmPhaseBChecksTheAccountBeforeReturningNotFound() {
+        reservationFailsThenRereads(null, new BusinessException(ErrorCode.NOT_FOUND));
+
+        assertConfirmFailure(ErrorCode.NOT_FOUND, "操作记录不存在");
+
+        verifyPhaseBGuard().verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+    }
+
+    @Test
+    void confirmPhaseBWithAStaleAuthVersionRollsBackWithoutWritingFailed() {
+        var locked = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        reservationFailsThenRereads(locked, new BusinessException(ErrorCode.CONFLICT));
+        var unauthorized = new BusinessException(ErrorCode.UNAUTHORIZED);
+        doThrow(unauthorized).when(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+
+        assertSame(unauthorized, assertThrows(BusinessException.class,
+                () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        assertEquals(PENDING, locked.getStatus());
+        assertNull(locked.getConfirmedAt());
+        verifyPhaseBGuard().verify(transactions).rollback(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+    }
+
+    @Test
+    void confirmPhaseAChecksTheAccountBeforeReturningNotFound() {
+        writeTransaction();
+
+        assertConfirmFailure(ErrorCode.NOT_FOUND, "操作记录不存在");
+
+        verifyGuardedPhaseACommit();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"SUCCEEDED", "FAILED"})
+    void confirmPhaseAChecksTheAccountBeforeReturningAnExecutionSnapshot(AgentActionStatus status) {
+        var row = executedAction(status);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertExecutedSnapshot(status, response);
+        verifyGuardedPhaseACommit();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"REJECTED", "EXPIRED", "EXECUTING", "UNKNOWN"})
+    void confirmPhaseAChecksTheAccountBeforeRefusingOtherStates(AgentActionStatus status) {
+        var row = storedAction(status, STORED_NOW);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+
+        assertConfirmFailure(ErrorCode.CONFLICT, "当前操作状态不允许确认");
+
+        assertEquals(status, row.getStatus());
+        verifyGuardedPhaseACommit();
+    }
+
+    @Test
+    void confirmChecksTheAccountAndCommitsExpiryBeforeReturningConflict() {
+        var row = storedAction(PENDING, STORED_NOW);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(actions.updatePendingStatus(ACTION_ID, USER_ID, EXPIRED, UPDATED_AT)).thenReturn(1);
+
+        assertConfirmFailure(ErrorCode.CONFLICT, "操作已过期");
+
+        var order = verifyPhaseAGuard();
+        order.verify(actions).updatePendingStatus(ACTION_ID, USER_ID, EXPIRED, UPDATED_AT);
+        order.verify(transactions).commit(transaction);
+        verifyNoMoreInteractions(actions, transactions, accountWriteGuard);
+        verifyNoInteractions(reservationService);
+        assertNull(row.getConfirmedAt());
+    }
+
+    @Test
+    void confirmWithAStaleAuthVersionCannotExpireAPendingAction() {
+        var row = storedAction(PENDING, STORED_NOW);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        var unauthorized = new BusinessException(ErrorCode.UNAUTHORIZED);
+        doThrow(unauthorized).when(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+
+        assertSame(unauthorized, assertThrows(BusinessException.class,
+                () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        verifyPhaseAGuard().verify(transactions).rollback(transaction);
+        verifyNoMoreInteractions(actions, transactions, accountWriteGuard);
+        verifyNoInteractions(reservationService);
+        assertEquals(PENDING, row.getStatus());
+        assertNull(row.getConfirmedAt());
+    }
+
+    @Test
+    void confirmChecksTheAccountBeforeRefusingAWaitlistAction() {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        row.setActionType(JOIN_WAITLIST);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+
+        assertConfirmFailure(ErrorCode.BAD_REQUEST, "当前版本暂不支持确认该操作类型");
+
+        assertEquals(PENDING, row.getStatus());
+        verifyGuardedPhaseACommit();
+    }
+
+    private void assertConfirmFailure(ErrorCode code, String message) {
+        var exception = assertThrows(BusinessException.class, () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION));
+        assertEquals(code, exception.getErrorCode());
+        assertEquals(message, exception.getMessage());
+    }
+
+    private AgentAction executedAction(AgentActionStatus state) {
+        var row = storedAction(state, STORED_NOW.minusSeconds(5));
+        row.setConfirmedAt(utc(STORED_NOW.minusSeconds(10)));
+        row.setUpdatedAt(row.getConfirmedAt());
+        if (state == SUCCEEDED) {
+            row.setResultJson(json.writeValueAsString(new AgentActionResult(RESERVATION_ID, null)));
+        } else {
+            row.setErrorCode(ErrorCode.NOT_FOUND.name());
+            row.setErrorMessage("首次确认时场次不存在");
+        }
+        return row;
+    }
+
+    private void assertExecutedSnapshot(AgentActionStatus status, AgentActionResponse response) {
+        assertEquals(status, response.status());
+        assertEquals(STORED_NOW.minusSeconds(10), response.confirmedAt());
+        assertEquals(status == SUCCEEDED ? new AgentActionResult(RESERVATION_ID, null) : null, response.result());
+        assertEquals(status == FAILED ? new AgentActionError(ErrorCode.NOT_FOUND.name(), "首次确认时场次不存在") : null,
+                response.error());
+    }
+
+    private void reservationFailsThenRereads(AgentAction locked, BusinessException failure) {
+        when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID))
+                .thenReturn(storedAction(PENDING, STORED_NOW.plusSeconds(1)), locked);
+        when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION)).thenThrow(failure);
+    }
+
+    private InOrder verifyPhaseBGuard() {
+        var order = inOrder(transactions, actions, reservationService, accountWriteGuard);
+        verifyConfirmLock(order);
+        order.verify(reservationService).createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION);
+        order.verify(transactions).rollback(transaction);
+        verifyConfirmLock(order);
+        order.verify(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+        return order;
+    }
+
+    private void verifyGuardedPhaseACommit() {
+        verifyPhaseAGuard().verify(transactions).commit(transaction);
+        verifyNoMoreInteractions(actions, transactions, accountWriteGuard);
+        verifyNoInteractions(reservationService);
+    }
+
+    private InOrder verifyPhaseAGuard() {
+        var order = inOrder(transactions, actions, accountWriteGuard);
+        verifyConfirmLock(order);
+        order.verify(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+        return order;
+    }
+
+    private void verifyConfirmLock(InOrder order) {
+        var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
+        order.verify(transactions).getTransaction(definition.capture());
+        order.verify(actions).selectOwnedForUpdate(ACTION_ID, USER_ID);
+        assertEquals(TransactionDefinition.ISOLATION_READ_COMMITTED, definition.getValue().getIsolationLevel());
+        assertEquals(TransactionDefinition.PROPAGATION_REQUIRES_NEW, definition.getValue().getPropagationBehavior());
     }
 
     private void verifyRejectTransaction(AgentActionStatus expectedStatus) {

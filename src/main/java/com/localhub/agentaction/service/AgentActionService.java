@@ -3,14 +3,14 @@ package com.localhub.agentaction.service;
 import com.localhub.agentaction.dto.AgentActionResponse;
 import com.localhub.agentaction.dto.PrepareAgentActionRequest;
 
-/** 管理用户确认前的 Agent 操作账本。 */
+/** 管理用户确认前的 Agent 操作账本 */
 public interface AgentActionService {
-    /** 预检业务条件并幂等保存待确认操作。 */
+    /** 预检业务条件并幂等保存待确认操作 */
     AgentActionResponse prepare(long userId, PrepareAgentActionRequest request);
 
-    /** 只读查询本人操作，并按当前时间计算展示状态。 */
+    /** 只读查询本人操作，并按当前时间计算展示状态 */
     AgentActionResponse get(long userId, String actionId);
 
-    /** 拒绝本人待确认操作，提交过期状态后向调用方报告冲突。 */
+    /** 拒绝本人待确认操作，提交过期状态后向调用方报告冲突 */
     AgentActionResponse reject(long userId, String actionId);
 }

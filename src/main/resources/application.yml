@@ -64,9 +64,13 @@ localhub:
     stream-prefix: localhub.hot.
     replicas: 3
 
+  agent-action:
+    ttl-seconds: 300
+    low-capacity-threshold: 5
+
   activity:
     detail-warmup:
-      # enabled 仅控制预热 Job。activity-ids 同时指定短时快照名单
+      # enabled 仅控制预热 Job，activity-ids 同时指定短时快照名单
       enabled: false
       activity-ids: []
       interval-ms: 60000

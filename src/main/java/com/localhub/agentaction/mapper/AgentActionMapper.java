@@ -11,7 +11,7 @@ import org.apache.ibatis.annotations.Update;
 
 import java.time.LocalDateTime;
 
-/** 读写用户自己的操作账本。 */
+/** 读写用户自己的操作账本 */
 @Mapper
 public interface AgentActionMapper {
     String SELECT_ACTION = """
@@ -23,21 +23,21 @@ public interface AgentActionMapper {
             FROM agent_action
             """;
 
-    /** 按用户的防重放键查找原操作。 */
+    /** 按用户的防重放键查找原操作 */
     @Select(SELECT_ACTION + "WHERE user_id = #{userId} AND prepare_request_id = #{prepareRequestId}")
     AgentAction selectByPrepareRequestId(@Param("userId") long userId,
                                          @Param("prepareRequestId") String prepareRequestId);
 
-    /** 查询本人操作。 */
+    /** 查询本人操作 */
     @Select(SELECT_ACTION + "WHERE id = #{id} AND user_id = #{userId}")
     AgentAction selectOwned(@Param("id") String id, @Param("userId") long userId);
 
-    /** 从数据库锁定并读取本人操作的当前状态。 */
+    /** 从数据库锁定并读取本人操作的当前状态 */
     @Options(flushCache = Options.FlushCachePolicy.TRUE, useCache = false)
     @Select(SELECT_ACTION + "WHERE id = #{id} AND user_id = #{userId} FOR UPDATE")
     AgentAction selectOwnedForUpdate(@Param("id") String id, @Param("userId") long userId);
 
-    /** 保存待确认操作。 */
+    /** 保存待确认操作 */
     @Insert("""
             INSERT INTO agent_action
                 (id, user_id, prepare_request_id, action_type, session_id, target_id,
@@ -47,7 +47,7 @@ public interface AgentActionMapper {
             """)
     int insert(AgentAction action);
 
-    /** 持有操作行锁后推进本人待确认操作的状态。 */
+    /** 持有操作行锁后推进本人待确认操作的状态 */
     @Update("""
             UPDATE agent_action
             SET status = #{status}, updated_at = #{now}

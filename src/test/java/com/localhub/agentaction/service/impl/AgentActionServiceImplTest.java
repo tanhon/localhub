@@ -71,6 +71,7 @@ class AgentActionServiceImplTest {
     private static final long ACTIVITY_ID = 20L;
     private static final long VENUE_ID = 30L;
     private static final long TTL_SECONDS = 420L;
+    private static final int LOW_CAPACITY_THRESHOLD = 5;
     private static final String REQUEST_ID = "request-42";
     private static final String ACTION_ID = "589a6888-06fe-47a0-b554-c0761fd9d121";
     private static final Instant NOW = Instant.parse("2026-12-02T02:00:00.123456789Z");
@@ -103,7 +104,7 @@ class AgentActionServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new AgentActionServiceImpl(actions, sessions, activities, venues,
-                reservations, waitlist, json, CLOCK, transactions, TTL_SECONDS);
+                reservations, waitlist, json, CLOCK, transactions, TTL_SECONDS, LOW_CAPACITY_THRESHOLD);
     }
 
     @ParameterizedTest
@@ -293,8 +294,7 @@ class AgentActionServiceImplTest {
                 () -> assertEquals(session.getStartTime().atZone(CLOCK.getZone()).toInstant(), response.card().startsAt()),
                 () -> assertEquals(session.getEndTime().atZone(CLOCK.getZone()).toInstant(), response.card().endsAt()),
                 () -> assertEquals(1, response.card().remainingCapacitySnapshot()),
-                () -> assertTrue(response.card().summary().contains("确认前不锁定名额")),
-                () -> assertTrue(response.card().summary().contains("名额紧张")),
+                () -> assertEquals("准备预约，当前名额较少，请及时确认。", response.card().summary()),
                 () -> assertEquals(response.card(), json.readValue(row.getValue().getSummaryJson(), AgentActionCard.class)),
                 () -> assertNull(response.confirmedAt()),
                 () -> assertNull(response.result()),
@@ -318,7 +318,24 @@ class AgentActionServiceImplTest {
 
         assertEquals(JOIN_WAITLIST, response.actionType());
         assertEquals(remainingCapacity, response.card().remainingCapacitySnapshot());
-        assertTrue(response.card().summary().contains("确认前不锁定名额"));
+        assertEquals("准备加入候补。", response.card().summary());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 6})
+    void prepareUsesConfiguredLowCapacityThresholdForReserveSummary(int remainingCapacity) {
+        existingSession(remainingCapacity);
+        existingActivity(ActivityStatus.PUBLISHED);
+        existingVenue();
+        writeTransaction();
+        when(actions.insert(any())).thenReturn(1);
+
+        var response = service.prepare(USER_ID, RESERVE_REQUEST);
+
+        assertEquals(
+                remainingCapacity <= LOW_CAPACITY_THRESHOLD ? "准备预约，当前名额较少，请及时确认。" : "准备预约。",
+                response.card().summary()
+        );
     }
 
     @ParameterizedTest

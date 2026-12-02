@@ -37,7 +37,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 
-/** 维护 Agent 操作账本中的准备和拒绝状态。 */
+/** 维护 Agent 操作账本中的准备和拒绝状态 */
 @Service
 public class AgentActionServiceImpl implements AgentActionService {
     private final AgentActionMapper agentActionMapper;
@@ -49,9 +49,10 @@ public class AgentActionServiceImpl implements AgentActionService {
     private final JsonMapper json;
     private final Clock clock;
     private final TransactionTemplate writeTransaction;
-    private final long ttlSeconds;
+	private final long ttlSeconds;
+    private final int lowCapacityThreshold;
 
-    /** 注入操作账本及预检依赖，并配置短事务和准备有效期。 */
+    /** 注入操作账本及预检依赖，并配置短事务和准备有效期 */
     public AgentActionServiceImpl(
             AgentActionMapper agentActionMapper,
             ActivitySessionMapper activitySessionMapper,
@@ -62,7 +63,8 @@ public class AgentActionServiceImpl implements AgentActionService {
             JsonMapper json,
             Clock clock,
             PlatformTransactionManager transactionManager,
-            @Value("${localhub.agent-action.ttl-seconds:300}") long ttlSeconds
+            @Value("${localhub.agent-action.ttl-seconds:300}") long ttlSeconds,
+            @Value("${localhub.agent-action.low-capacity-threshold:5}") int  lowCapacityThreshold
     ) {
         this.agentActionMapper = agentActionMapper;
         this.activitySessionMapper = activitySessionMapper;
@@ -73,12 +75,16 @@ public class AgentActionServiceImpl implements AgentActionService {
         this.json = json;
         this.clock = clock;
         this.writeTransaction = new TransactionTemplate(transactionManager);
-        this.writeTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+	    this.writeTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.writeTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         if (ttlSeconds <= 0) {
             throw new IllegalArgumentException("localhub.agent-action.ttl-seconds 必须大于0");
         }
         this.ttlSeconds = ttlSeconds;
+        if (lowCapacityThreshold < 0) {
+            throw new IllegalArgumentException("localhub.agent-action.low-capacity-threshold 不能小于0");
+        }
+        this.lowCapacityThreshold = lowCapacityThreshold;
     }
 
     @Override
@@ -86,12 +92,14 @@ public class AgentActionServiceImpl implements AgentActionService {
         validateActionType(request);
 
         AgentAction existing = agentActionMapper.selectByPrepareRequestId(userId, request.prepareRequestId());
+
         if (existing != null) {
             return replay(existing, request);
         }
 
         AgentActionCard card = preflight(userId, request);
         AgentAction action = newPendingAction(userId, request, card);
+
         try {
             writeTransaction.executeWithoutResult(status -> {
                 if (agentActionMapper.insert(action) != 1) {
@@ -99,11 +107,13 @@ public class AgentActionServiceImpl implements AgentActionService {
                 }
             });
         } catch (DuplicateKeyException exception) {
-            // 插入事务已回滚，用已提交记录判断是重放还是同键不同参数。
+            // 插入事务已回滚，用已提交记录判断是重放还是同键不同参数
             AgentAction committed = agentActionMapper.selectByPrepareRequestId(userId, request.prepareRequestId());
+
             if (committed == null) {
                 throw exception;
             }
+
             return replay(committed, request);
         }
 
@@ -113,9 +123,11 @@ public class AgentActionServiceImpl implements AgentActionService {
     @Override
     public AgentActionResponse get(long userId, String actionId) {
         AgentAction action = agentActionMapper.selectOwned(canonicalActionId(actionId), userId);
+
         if (action == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "操作记录不存在");
         }
+
         return toResponse(action);
     }
 
@@ -124,7 +136,7 @@ public class AgentActionServiceImpl implements AgentActionService {
         String id = canonicalActionId(actionId);
         RejectOutcome outcome = writeTransaction.execute(status -> rejectLocked(userId, id));
 
-        // 到这里事务已经提交，过期对应的 409 不会回滚状态更新。
+        // 到这里事务已经提交，过期对应的 409 不会回滚状态更新
         return switch (outcome.decision()) {
             case NOT_FOUND -> throw new BusinessException(ErrorCode.NOT_FOUND, "操作记录不存在");
             case REJECTED -> toResponse(outcome.action());
@@ -137,6 +149,7 @@ public class AgentActionServiceImpl implements AgentActionService {
         if (request.actionType() != AgentActionType.RESERVE && request.actionType() != AgentActionType.JOIN_WAITLIST) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "当前版本暂不支持该操作类型");
         }
+
         if (request.targetId() != null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标记录ID与操作类型不匹配");
         }
@@ -148,32 +161,41 @@ public class AgentActionServiceImpl implements AgentActionService {
                 || !Objects.equals(action.getTargetId(), request.targetId())) {
             throw new BusinessException(ErrorCode.CONFLICT, "重复的准备请求参数不一致");
         }
+
         return toResponse(action);
     }
 
     private AgentActionCard preflight(long userId, PrepareAgentActionRequest request) {
         Long sessionId = request.sessionId();
         ActivitySession session = activitySessionMapper.selectById(sessionId);
+
         if (session == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "活动场次不存在");
         }
+
         Activity activity = activityMapper.selectById(session.getActivityId());
         validateEligibility(activity, session, LocalDateTime.now(clock));
 
         if (activitySessionMapper.isHotSession(sessionId)) {
             throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
         }
+
         if (reservationOrderMapper.countConfirmedByUserIdAndSessionId(userId, sessionId) > 0) {
             throw new BusinessException(ErrorCode.CONFLICT, "你已经预约过该场次");
         }
+
         validateCapacityAndQueue(userId, request.actionType(), session);
 
         String venueName = venueMapper.selectById(activity.getVenueId()).getName();
+
         return new AgentActionCard(
-                activity.getId(), activity.getTitle(), venueName,
+                activity.getId(),
+                activity.getTitle(),
+                venueName,
                 session.getStartTime().atZone(clock.getZone()).toInstant(),
                 session.getEndTime().atZone(clock.getZone()).toInstant(),
-                session.getRemainingCapacity(), summarize(request.actionType(), session.getRemainingCapacity())
+                session.getRemainingCapacity(),
+                summarize(request.actionType(), session.getRemainingCapacity())
         );
     }
 
@@ -197,31 +219,38 @@ public class AgentActionServiceImpl implements AgentActionService {
 
     private void validateCapacityAndQueue(long userId, AgentActionType type, ActivitySession session) {
         Long sessionId = session.getId();
+
         if (type == AgentActionType.RESERVE) {
             if (session.getRemainingCapacity() <= 0) {
                 throw new BusinessException(ErrorCode.CONFLICT, "场次名额不足");
             }
+
             if (waitlistEntryMapper.countWaitingBySessionId(sessionId) > 0) {
                 throw new BusinessException(ErrorCode.CONFLICT, "该场次已有候补队列，请申请候补或等待候补处理");
             }
+
             return;
         }
+
         if (waitlistEntryMapper.countWaitingByUserIdAndSessionId(userId, sessionId) > 0) {
             throw new BusinessException(ErrorCode.CONFLICT, "你已经在该场次的候补队列中");
         }
+
         if (session.getRemainingCapacity() > 0 && waitlistEntryMapper.countWaitingBySessionId(sessionId) == 0) {
             throw new BusinessException(ErrorCode.CONFLICT, "场次仍有名额，请直接预约");
         }
     }
 
-    private static String summarize(AgentActionType type, int remainingCapacity) {
+    private String summarize(AgentActionType type, int remainingCapacity) {
         if (type == AgentActionType.JOIN_WAITLIST) {
-            return "准备加入候补。确认前不锁定名额。";
+            return "准备加入候补。";
         }
-        if (remainingCapacity == 1) {
-            return "准备预约。确认前不锁定名额。名额紧张，请及时确认。";
+
+        if (remainingCapacity <= lowCapacityThreshold) {
+            return "准备预约，当前名额较少，请及时确认。";
         }
-        return "准备预约。确认前不锁定名额。";
+
+        return "准备预约。";
     }
 
     private AgentAction newPendingAction(long userId, PrepareAgentActionRequest request, AgentActionCard card) {
@@ -243,12 +272,15 @@ public class AgentActionServiceImpl implements AgentActionService {
 
     private RejectOutcome rejectLocked(long userId, String id) {
         AgentAction action = agentActionMapper.selectOwnedForUpdate(id, userId);
+
         if (action == null) {
             return new RejectOutcome(RejectDecision.NOT_FOUND, null);
         }
+
         if (action.getStatus() == AgentActionStatus.REJECTED) {
             return new RejectOutcome(RejectDecision.REJECTED, action);
         }
+
         if (action.getStatus() != AgentActionStatus.PENDING) {
             return new RejectOutcome(RejectDecision.CONFLICT, null);
         }
@@ -257,30 +289,43 @@ public class AgentActionServiceImpl implements AgentActionService {
         boolean expired = !now.isBefore(action.getExpiresAt().toInstant(ZoneOffset.UTC));
         AgentActionStatus newStatus = expired ? AgentActionStatus.EXPIRED : AgentActionStatus.REJECTED;
         LocalDateTime updatedAt = LocalDateTime.ofInstant(now, ZoneOffset.UTC);
+
         if (agentActionMapper.updatePendingStatus(id, userId, newStatus, updatedAt) != 1) {
             throw new IllegalStateException("已锁定的待确认操作未能更新");
         }
+
         action.setStatus(newStatus);
         action.setUpdatedAt(updatedAt);
+
         return new RejectOutcome(expired ? RejectDecision.EXPIRED_NOW : RejectDecision.REJECTED, action);
     }
 
     private AgentActionResponse toResponse(AgentAction action) {
         Instant expiresAt = action.getExpiresAt().toInstant(ZoneOffset.UTC);
         AgentActionStatus status = action.getStatus();
+
         if (status == AgentActionStatus.PENDING && !clock.instant().isBefore(expiresAt)) {
             status = AgentActionStatus.EXPIRED;
         }
+
         LocalDateTime confirmedAt = action.getConfirmedAt();
         AgentActionResult result = action.getResultJson() == null ? null
                 : json.readValue(action.getResultJson(), AgentActionResult.class);
         AgentActionError error = action.getErrorCode() == null ? null
                 : new AgentActionError(action.getErrorCode(), action.getErrorMessage());
+
         return new AgentActionResponse(
-                action.getId(), action.getActionType(), action.getSessionId(), action.getTargetId(), status, expiresAt,
+                action.getId(),
+                action.getActionType(),
+                action.getSessionId(),
+                action.getTargetId(),
+                status,
+                expiresAt,
                 confirmedAt == null ? null : confirmedAt.toInstant(ZoneOffset.UTC),
-                action.getCreatedAt().toInstant(ZoneOffset.UTC), json.readValue(action.getSummaryJson(), AgentActionCard.class),
-                result, error
+                action.getCreatedAt().toInstant(ZoneOffset.UTC),
+                json.readValue(action.getSummaryJson(), AgentActionCard.class),
+                result,
+                error
         );
     }
 
@@ -288,13 +333,15 @@ public class AgentActionServiceImpl implements AgentActionService {
         if (actionId != null) {
             try {
                 String canonical = UUID.fromString(actionId).toString();
+
                 if (canonical.equalsIgnoreCase(actionId)) {
                     return canonical;
                 }
             } catch (IllegalArgumentException ignored) {
-                // 格式异常由统一业务响应返回。
+                // 格式异常由统一业务响应返回
             }
         }
+
         throw new BusinessException(ErrorCode.BAD_REQUEST, "操作ID格式不正确");
     }
 

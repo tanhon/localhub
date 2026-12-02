@@ -5,7 +5,7 @@ import com.localhub.agentaction.domain.AgentActionType;
 
 import java.time.Instant;
 
-/** 对当前用户返回的操作快照。 */
+/** 对当前用户返回的操作快照 */
 public record AgentActionResponse(
         String actionId,
         AgentActionType actionType,

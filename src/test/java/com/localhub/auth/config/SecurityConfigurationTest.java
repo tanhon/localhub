@@ -6,6 +6,8 @@ import java.util.UUID;
 import com.localhub.auth.controller.AuthController;
 import com.localhub.activity.controller.AdminActivityController;
 import com.localhub.activity.service.ActivityService;
+import com.localhub.agentaction.controller.AgentActionController;
+import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.auth.dto.LoginResponse;
 import com.localhub.auth.service.AuthService;
 import com.localhub.auth.service.RefreshTokenService;
@@ -87,7 +89,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @ActiveProfiles("test")
 @WebMvcTest({AuthController.class, ActivityCategoryController.class, ReservationController.class,
-        WaitlistController.class, NotificationController.class, AdminActivityController.class})
+        WaitlistController.class, NotificationController.class, AdminActivityController.class,
+        AgentActionController.class})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import({SecurityConfiguration.class, JwtConfiguration.class, RefreshTokenCookieSupport.class,
         SecurityConfigurationTest.FixedClockConfiguration.class})
@@ -131,6 +134,9 @@ class SecurityConfigurationTest {
 
     @MockitoBean
     private ActivityService activityService;
+
+    @MockitoBean
+    private AgentActionService agentActionService;
 
     @DynamicPropertySource
     static void jwtProperties(DynamicPropertyRegistry registry) {
@@ -450,12 +456,31 @@ class SecurityConfigurationTest {
 
     @ParameterizedTest
     @CsvSource({"GET,/api/reservations", "POST,/api/hot-sessions/1/commands",
-            "POST,/api/notifications/1/read", "POST,/api/admin/activities"})
+            "POST,/api/notifications/1/read", "POST,/api/admin/activities",
+            "POST,/api/agent-actions", "GET,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8",
+            "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/reject"})
     void otherEndpointsKeepAccountCheckAtEntry(String method, String path) throws Exception {
         when(accountVersions.selectEnabledAuthVersion(7L)).thenReturn(1L);
         assertUnauthorized(mockMvc.perform(request(HttpMethod.valueOf(method), path)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token())));
         verify(accountVersions).selectEnabledAuthVersion(7L);
+        verifyNoInteractions(agentActionService);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GET,/api/agent-actions", "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8",
+            "GET,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/reject",
+            "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/confirm",
+            "POST,/api/agent-actions/2324d2db-42bf-489f-8548-b907cb8066d8/reject/extra"})
+    void agentActions_shouldDenyUnlistedMethodsAndPaths(String method, String path) throws Exception {
+        when(accountVersions.selectEnabledAuthVersion(7L)).thenReturn(0L);
+
+        mockMvc.perform(request(HttpMethod.valueOf(method), path)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(403));
+
+        verifyNoInteractions(agentActionService);
     }
 
     @ParameterizedTest

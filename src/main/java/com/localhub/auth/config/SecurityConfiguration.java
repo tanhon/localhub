@@ -133,6 +133,7 @@ public class SecurityConfiguration {
                                 "/api/reservations",
                                 "/api/reservations/*",
                                 "/api/waitlists",
+                                "/api/agent-actions/*",
                                 "/api/notifications",
                                 "/api/notifications/unread-count"
                         ).authenticated()
@@ -143,6 +144,8 @@ public class SecurityConfiguration {
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/hot-sessions/*/commands",
+                                "/api/agent-actions",
+                                "/api/agent-actions/*/reject",
                                 "/api/notifications/*/read",
                                 "/api/auth/logout"
                         ).authenticated()

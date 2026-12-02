@@ -19,8 +19,9 @@ import java.util.List;
  */
 @Mapper
 public interface ActivitySessionMapper extends BaseMapper<ActivitySession> {
-    /** 在已有活动/场次锁内检查持久模式，开关关闭也不能绕回同步入口。 */
+    /** 读取当前持久模式，避免同一 SqlSession 复用取得场次锁前的查询结果。 */
     @Select("SELECT COUNT(*) > 0 FROM hot_session_control WHERE session_id=#{id} AND phase NOT IN ('PENDING','DISABLED','RETIRED')")
+    @Options(flushCache = Options.FlushCachePolicy.TRUE, useCache = false)
     boolean isHotSession(@Param("id") Long id);
 
     /** 管理员只可编辑已排空并暂停的热点场次。调用者必须先持有活动锁。 */

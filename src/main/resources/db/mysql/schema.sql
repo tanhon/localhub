@@ -393,6 +393,67 @@ CREATE TABLE IF NOT EXISTS activity_session
   COLLATE = utf8mb4_unicode_ci
     COMMENT = '活动场次表';
 
+# Agent 操作账本
+CREATE TABLE IF NOT EXISTS agent_action
+(
+    id                 CHAR(36)    CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        COMMENT '操作UUID',
+    user_id            BIGINT       NOT NULL
+        COMMENT '操作所属用户ID',
+    prepare_request_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        COMMENT '准备请求幂等键',
+    action_type        VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        COMMENT '操作类型',
+    session_id         BIGINT       NOT NULL
+        COMMENT '目标场次ID',
+    target_id          BIGINT       NULL
+        COMMENT '取消预约或退出候补的目标记录ID',
+    status             VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'PENDING'
+        COMMENT '操作状态',
+    summary_json       JSON         NOT NULL
+        COMMENT '确认卡片展示快照',
+    result_json        JSON         NULL
+        COMMENT '结构化业务执行结果',
+    error_code         VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL
+        COMMENT '业务错误码',
+    error_message      VARCHAR(255) NULL
+        COMMENT '业务错误提示',
+    hot_request_id     CHAR(36)    CHARACTER SET ascii COLLATE ascii_bin NULL
+        COMMENT '热点路径稳定申请号',
+    expires_at         DATETIME(3)  NOT NULL
+        COMMENT '操作到期时间（UTC）',
+    confirmed_at       DATETIME(3)  NULL
+        COMMENT '确认时间（UTC）',
+    created_at         DATETIME(3)  NOT NULL
+        COMMENT '创建时间（UTC）',
+    updated_at         DATETIME(3)  NOT NULL
+        COMMENT '更新时间（UTC）',
+
+    PRIMARY KEY (id),
+
+    CONSTRAINT uk_agent_action_prepare UNIQUE (user_id, prepare_request_id),
+
+    CONSTRAINT fk_agent_action_user FOREIGN KEY (user_id)
+        REFERENCES app_user (id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_agent_action_session FOREIGN KEY (session_id)
+        REFERENCES activity_session (id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+
+    CONSTRAINT chk_agent_action_type
+        CHECK (action_type IN ('RESERVE', 'JOIN_WAITLIST', 'CANCEL_RESERVATION', 'CANCEL_WAITLIST')),
+    CONSTRAINT chk_agent_action_target
+        CHECK ((action_type IN ('RESERVE', 'JOIN_WAITLIST') AND target_id IS NULL)
+            OR (action_type IN ('CANCEL_RESERVATION', 'CANCEL_WAITLIST') AND target_id IS NOT NULL)),
+    CONSTRAINT chk_agent_action_status
+        CHECK (status IN ('PENDING', 'SUCCEEDED', 'FAILED', 'REJECTED', 'EXPIRED', 'EXECUTING', 'UNKNOWN')),
+
+    INDEX idx_agent_action_user_created (user_id, created_at, id),
+    INDEX idx_agent_action_session_status (session_id, status)
+
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci
+    COMMENT = 'Agent 操作账本';
+
 # 创建预约订单表
 CREATE TABLE IF NOT EXISTS reservation_order
 (

@@ -1,0 +1,334 @@
+package com.localhub.agentaction.integration;
+
+import com.localhub.activitysession.mapper.ActivitySessionMapper;
+import com.localhub.auth.jwt.JwtTokenIssuer;
+import com.localhub.auth.service.TokenRevocationService;
+import com.localhub.user.domain.SystemRole;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.util.TestPropertyValues;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
+import org.springframework.context.ApplicationContextInitializer;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.net.URI;
+import java.security.SecureRandom;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/** 通过真实 JWT、HTTP 路由和隔离的 MySQL 库验证操作账本。 */
+@Tag("integration")
+@ActiveProfiles("local")
+@ContextConfiguration(initializers = AgentActionIT.IsolatedSchemaInitializer.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
+@SpringBootTest(properties = {
+        "localhub.waitlist.maintenance.enabled=false",
+        "localhub.waitlist.allocation.enabled=false",
+        "localhub.outbox.processing.enabled=false",
+        "localhub.outbox.publication.enabled=false",
+        "localhub.messaging.rabbitmq.enabled=false",
+        "localhub.hot-reservation.enabled=false"
+})
+class AgentActionIT {
+    private static final String PATH = "/api/agent-actions";
+    private static final String SCHEMA_PREFIX = "localhub_agent_action_it_";
+    private static final String JWT_SECRET = newJwtSecret();
+
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private MockMvc mvc;
+    @Autowired private JsonMapper json;
+    @Autowired private JwtTokenIssuer issuer;
+    @Autowired private PasswordEncoder passwordEncoder;
+    @Autowired private SqlSessionFactory sqlSessionFactory;
+    @Autowired private Clock clock;
+    @MockitoBean private TokenRevocationService tokenRevocationService;
+
+    private long userId;
+    private long otherUserId;
+    private long activityId;
+    private long sessionId;
+    private LocalDateTime now;
+
+    @DynamicPropertySource
+    static void jwtProperties(DynamicPropertyRegistry registry) {
+        registry.add("localhub.jwt.secret-base64", () -> JWT_SECRET);
+    }
+
+    @BeforeEach
+    void setUp() {
+        assertTrue(jdbc.queryForObject("SELECT DATABASE()", String.class).startsWith(SCHEMA_PREFIX));
+        String suffix = UUID.randomUUID().toString();
+        String passwordHash = passwordEncoder.encode("AgentAction-IT-Original");
+        now = LocalDateTime.now(clock).withNano(0);
+        userId = insertUser("owner-" + suffix, passwordHash);
+        otherUserId = insertUser("other-" + suffix, passwordHash);
+        long categoryId = insert("INSERT INTO activity_category (name) VALUES (?)", "Agent-" + suffix);
+        long venueId = insert("""
+                INSERT INTO venue (name, city, address, contact_phone)
+                VALUES ('操作账本测试场馆', '测试市', '测试路1号', '12345678')
+                """);
+        activityId = insert("""
+                INSERT INTO activity (category_id, venue_id, creator_id, title, summary, description, status, published_at)
+                VALUES (?, ?, ?, '操作账本测试活动', '测试简介', '测试描述', 'PUBLISHED', ?)
+                """, categoryId, venueId, userId, now.minusDays(1));
+        sessionId = insertSession(now.plusDays(2));
+    }
+
+    @Test
+    void concurrentPrepareStoresOneStableSnapshotAndRejectsDifferentParameters() throws Exception {
+        String bearer = bearer(userId, 0L);
+        int requests = 6;
+        var start = new CyclicBarrier(requests);
+        List<Callable<JsonNode>> tasks = new ArrayList<>();
+        for (int i = 0; i < requests; i++) {
+            tasks.add(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return prepare(bearer, "concurrent-prepare", sessionId);
+            });
+        }
+
+        JsonNode snapshot;
+        try (var executor = Executors.newFixedThreadPool(requests)) {
+            var responses = executor.invokeAll(tasks, 20, TimeUnit.SECONDS);
+            snapshot = responses.getFirst().get();
+            for (var response : responses) {
+                assertEquals(snapshot, response.get());
+            }
+        }
+
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM agent_action WHERE user_id = ? AND prepare_request_id = 'concurrent-prepare'
+                """, Integer.class, userId));
+        assertEquals("PENDING", snapshot.path("status").asString());
+        assertEquals("操作账本测试活动", snapshot.path("card").path("activityTitle").asString());
+        assertEquals("操作账本测试场馆", snapshot.path("card").path("venueName").asString());
+        assertEquals(2, snapshot.path("card").path("remainingCapacitySnapshot").asInt());
+        assertEquals(now.plusDays(2).atZone(clock.getZone()).toInstant(),
+                Instant.parse(snapshot.path("card").path("startsAt").asString()));
+        assertEquals(2, jdbc.queryForObject(
+                "SELECT remaining_capacity FROM activity_session WHERE id = ?", Integer.class, sessionId));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM reservation_order WHERE session_id = ?", Integer.class, sessionId));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM waitlist_entry WHERE session_id = ?", Integer.class, sessionId));
+        Instant expiresAt = Instant.parse(snapshot.path("expiresAt").asString());
+        assertEquals(Duration.ofMinutes(5), Duration.between(
+                Instant.parse(snapshot.path("createdAt").asString()), expiresAt));
+        assertEquals(LocalDateTime.ofInstant(expiresAt, ZoneOffset.UTC), jdbc.queryForObject(
+                "SELECT expires_at FROM agent_action WHERE id = ?", LocalDateTime.class,
+                snapshot.path("actionId").asString()));
+
+        long otherSessionId = insertSession(now.plusDays(3));
+        mvc.perform(prepareRequest(bearer, "concurrent-prepare", otherSessionId))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("重复的准备请求参数不一致"));
+    }
+
+    @Test
+    void getAndRejectHideActionsFromOtherUsers() throws Exception {
+        String ownerBearer = bearer(userId, 0L);
+        String actionId = prepare(ownerBearer, "owner-only", sessionId).path("actionId").asString();
+        String otherBearer = bearer(otherUserId, 0L);
+
+        mvc.perform(get(PATH + "/{actionId}", actionId).header(HttpHeaders.AUTHORIZATION, otherBearer))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("操作记录不存在"));
+        mvc.perform(post(PATH + "/{actionId}/reject", actionId).header(HttpHeaders.AUTHORIZATION, otherBearer))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("操作记录不存在"));
+        assertEquals("PENDING", storedStatus(actionId));
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mvc.perform(post(PATH + "/{actionId}/reject", actionId).header(HttpHeaders.AUTHORIZATION, ownerBearer))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("REJECTED"));
+        }
+        assertEquals("REJECTED", storedStatus(actionId));
+    }
+
+    @Test
+    void getShowsExpiryWithoutWritingAndRejectCommitsExpiryBeforeReturningConflict() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepare(bearer, "expiry", sessionId).path("actionId").asString();
+        jdbc.update("UPDATE agent_action SET expires_at = created_at WHERE id = ?", actionId);
+        var before = jdbc.queryForMap("SELECT * FROM agent_action WHERE id = ?", actionId);
+        assertEquals("PENDING", before.get("status"));
+
+        mvc.perform(get(PATH + "/{actionId}", actionId).header(HttpHeaders.AUTHORIZATION, bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("EXPIRED"));
+        assertEquals(before, jdbc.queryForMap("SELECT * FROM agent_action WHERE id = ?", actionId));
+
+        mvc.perform(post(PATH + "/{actionId}/reject", actionId).header(HttpHeaders.AUTHORIZATION, bearer))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("操作已过期"));
+        assertEquals("EXPIRED", storedStatus(actionId));
+    }
+
+    @Test
+    void passwordChangeInvalidatesOldJwtForAllThreeRoutes() throws Exception {
+        String staleBearer = bearer(userId, 0L);
+        String actionId = prepare(staleBearer, "before-password-change", sessionId).path("actionId").asString();
+        jdbc.update("UPDATE app_user SET password_hash = ? WHERE id = ?",
+                passwordEncoder.encode("AgentAction-IT-Changed"), userId);
+        long version = jdbc.queryForObject("SELECT auth_version FROM app_user WHERE id = ?", Long.class, userId);
+        assertEquals(1L, version);
+
+        mvc.perform(prepareRequest(staleBearer, "after-password-change", sessionId))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value(401));
+        mvc.perform(get(PATH + "/{actionId}", actionId).header(HttpHeaders.AUTHORIZATION, staleBearer))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value(401));
+        mvc.perform(post(PATH + "/{actionId}/reject", actionId).header(HttpHeaders.AUTHORIZATION, staleBearer))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value(401));
+        assertEquals("PENDING", storedStatus(actionId));
+        mvc.perform(get(PATH + "/{actionId}", actionId).header(HttpHeaders.AUTHORIZATION, bearer(userId, version)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void hotSessionLookupSeesChangesWithinTheSameSqlSession() throws Exception {
+        jdbc.update("INSERT INTO hot_session_control (session_id, phase) VALUES (?, 'PENDING')", sessionId);
+
+        try (var sqlSession = sqlSessionFactory.openSession()) {
+            var mapper = sqlSession.getMapper(ActivitySessionMapper.class);
+            assertFalse(mapper.isHotSession(sessionId));
+
+            // 直接走 JDBC 修改同一连接上的数据，避免 MyBatis 更新方法顺带清空一级缓存。
+            try (var update = sqlSession.getConnection().prepareStatement(
+                    "UPDATE hot_session_control SET phase = 'READY' WHERE session_id = ?")) {
+                update.setLong(1, sessionId);
+                assertEquals(1, update.executeUpdate());
+            }
+            assertTrue(mapper.isHotSession(sessionId));
+            sqlSession.rollback(true);
+        }
+    }
+
+    private long insertUser(String name, String passwordHash) {
+        return insert("INSERT INTO app_user (email, password_hash, display_name) VALUES (?, ?, ?)",
+                name + "@example.com", passwordHash, name);
+    }
+
+    private long insertSession(LocalDateTime startsAt) {
+        return insert("""
+                INSERT INTO activity_session
+                    (activity_id, start_time, end_time, booking_start_time, booking_end_time, capacity, remaining_capacity)
+                VALUES (?, ?, ?, ?, ?, 2, 2)
+                """, activityId, startsAt, startsAt.plusHours(2), now.minusHours(1), now.plusHours(1));
+    }
+
+    private long insert(String sql, Object... args) {
+        var key = new GeneratedKeyHolder();
+        jdbc.update(connection -> {
+            var statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            for (int i = 0; i < args.length; i++) {
+                statement.setObject(i + 1, args[i]);
+            }
+            return statement;
+        }, key);
+        return key.getKey().longValue();
+    }
+
+    private String bearer(long id, long authVersion) {
+        return "Bearer " + issuer.issueAccessToken(id, SystemRole.USER, authVersion).getTokenValue();
+    }
+
+    private JsonNode prepare(String bearer, String requestId, long id) throws Exception {
+        var response = mvc.perform(prepareRequest(bearer, requestId, id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).path("data");
+    }
+
+    private MockHttpServletRequestBuilder prepareRequest(String bearer, String requestId, long id) {
+        return post(PATH).header(HttpHeaders.AUTHORIZATION, bearer).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of(
+                        "prepareRequestId", requestId, "actionType", "RESERVE", "sessionId", id)));
+    }
+
+    private String storedStatus(String actionId) {
+        return jdbc.queryForObject("SELECT status FROM agent_action WHERE id = ?", String.class, actionId);
+    }
+
+    private static String newJwtSecret() {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        return Base64.getEncoder().encodeToString(key);
+    }
+
+    static class IsolatedSchemaInitializer implements ApplicationContextInitializer<GenericApplicationContext> {
+        @Override
+        public void initialize(GenericApplicationContext context) {
+            var environment = context.getEnvironment();
+            URI configuredUrl = URI.create(environment.getRequiredProperty("spring.datasource.url").substring(5));
+            String serverUrl = "jdbc:mysql://" + configuredUrl.getRawAuthority() + "/";
+            String options = configuredUrl.getRawQuery() == null ? "" : "?" + configuredUrl.getRawQuery();
+            String username = environment.getRequiredProperty("spring.datasource.username");
+            String password = environment.getRequiredProperty("spring.datasource.password");
+            String schema = SCHEMA_PREFIX + UUID.randomUUID().toString().replace("-", "");
+            String isolatedUrl = serverUrl + schema + options;
+
+            var admin = new JdbcTemplate(new DriverManagerDataSource(serverUrl + options, username, password));
+            admin.execute("CREATE DATABASE `" + schema + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            String dropSchema = "DROP DATABASE `" + schema + "`";
+            try {
+                var populator = new ResourceDatabasePopulator(new ClassPathResource("db/mysql/schema.sql"));
+                populator.setCommentPrefixes("--", "#");
+                populator.setSqlScriptEncoding("UTF-8");
+                populator.execute(new DriverManagerDataSource(isolatedUrl, username, password));
+            } catch (RuntimeException exception) {
+                admin.execute(dropSchema);
+                throw exception;
+            }
+            context.getDefaultListableBeanFactory().registerDisposableBean(schema, () -> admin.execute(dropSchema));
+            TestPropertyValues.of("spring.datasource.url=" + isolatedUrl, "spring.datasource.hikari.jdbc-url=" + isolatedUrl)
+                    .applyTo(context);
+        }
+    }
+}

@@ -1,8 +1,11 @@
-from typing import Literal, TypedDict
+from datetime import datetime
+from typing import Annotated, Literal, TypedDict
+from unicodedata import category
+from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, with_config
 
 
 class JavaLoginData(BaseModel):
@@ -30,13 +33,13 @@ class JavaCurrentUser(BaseModel):
 class JavaResponse[T](BaseModel):
     model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
-    # 对应 Java 的 ApiResponse<T>，这里只读取 data。
+    # 对应 Java 的 ApiResponse<T>，这里只读取 data
     data: T
 
 
+@with_config(ConfigDict(strict=True, extra="allow"))
 class JavaRecord(TypedDict):
-    # 客户端保留 Java 返回的字段，工具再按用途裁剪。
-    __pydantic_config__ = ConfigDict(strict=True, extra="allow")
+    # 客户端保留 Java 返回的字段，工具再按用途裁剪
 
     id: int
 
@@ -46,7 +49,7 @@ class JavaActivity(JavaRecord):
 
 
 class JavaActivitySession(JavaRecord):
-    # Java 的 LocalDateTime 是上海本地时间字符串，保留原值。
+    # Java 的 LocalDateTime 是上海本地时间字符串，保留原值
     startTime: str
     endTime: str
     remainingCapacity: int | None
@@ -55,10 +58,8 @@ class JavaActivitySession(JavaRecord):
 class JavaActivityDetail(JavaActivity):
     sessions: list[JavaActivitySession]
 
-
+@with_config(ConfigDict(strict=True))
 class JavaPage[T](TypedDict):
-    __pydantic_config__ = ConfigDict(strict=True)
-
     total: int
     totalPages: int
     pageNum: int
@@ -68,6 +69,129 @@ class JavaPage[T](TypedDict):
 
 class JavaNotificationPage(JavaPage[JavaRecord]):
     unreadCount: int
+
+
+type PrepareActionType = Literal["RESERVE", "JOIN_WAITLIST"]
+type AgentActionType = Literal[
+    "RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"
+]
+type AgentActionStatus = Literal[
+    "PENDING", "SUCCEEDED", "FAILED", "REJECTED", "EXPIRED", "EXECUTING", "UNKNOWN"
+]
+
+
+def _validate_utc_timestamp(value: str) -> str:
+    datetime.fromisoformat(value)
+    return value
+
+
+type UtcTimestamp = Annotated[
+    str,
+    Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|\+00:00)$"),
+    AfterValidator(_validate_utc_timestamp),
+]
+
+
+class _JavaActionModel(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+
+class JavaAgentActionCard(_JavaActionModel):
+    activityId: int
+    activityTitle: str
+    venueName: str
+    startsAt: UtcTimestamp
+    endsAt: UtcTimestamp
+    remainingCapacitySnapshot: int
+    summary: str
+
+
+class JavaAgentActionResult(_JavaActionModel):
+    reservationOrderId: int | None
+    waitlistEntryId: int | None
+
+
+class JavaAgentActionError(_JavaActionModel):
+    code: str
+    message: str
+
+
+class JavaAgentAction(_JavaActionModel):
+    actionId: str
+    actionType: AgentActionType
+    sessionId: int
+    targetId: int | None
+    status: AgentActionStatus
+    expiresAt: UtcTimestamp
+    confirmedAt: UtcTimestamp | None
+    createdAt: UtcTimestamp
+    card: JavaAgentActionCard
+    result: JavaAgentActionResult | None
+    error: JavaAgentActionError | None
+
+
+class AgentActionCardSnapshot(TypedDict):
+    activityId: str
+    activityTitle: str
+    venueName: str
+    startsAt: str
+    endsAt: str
+    remainingCapacitySnapshot: int
+    summary: str
+
+
+class AgentActionResultSnapshot(TypedDict):
+    reservationOrderId: str | None
+    waitlistEntryId: str | None
+
+
+class AgentActionErrorSnapshot(TypedDict):
+    code: str
+    message: str
+
+
+class AgentActionSnapshot(TypedDict):
+    actionId: str
+    actionType: AgentActionType
+    sessionId: str
+    targetId: str | None
+    status: AgentActionStatus
+    expiresAt: str
+    confirmedAt: str | None
+    createdAt: str
+    card: AgentActionCardSnapshot
+    result: AgentActionResultSnapshot | None
+    error: AgentActionErrorSnapshot | None
+
+
+def to_public_action_snapshot(action: JavaAgentAction) -> AgentActionSnapshot:
+    card = action.card
+    result = action.result
+    error = action.error
+    return {
+        "actionId": action.actionId,
+        "actionType": action.actionType,
+        "sessionId": str(action.sessionId),
+        "targetId": str(action.targetId) if action.targetId is not None else None,
+        "status": action.status,
+        "expiresAt": action.expiresAt,
+        "confirmedAt": action.confirmedAt,
+        "createdAt": action.createdAt,
+        "card": {
+            "activityId": str(card.activityId),
+            "activityTitle": card.activityTitle,
+            "venueName": card.venueName,
+            "startsAt": card.startsAt,
+            "endsAt": card.endsAt,
+            "remainingCapacitySnapshot": card.remainingCapacitySnapshot,
+            "summary": card.summary,
+        },
+        "result": {
+            "reservationOrderId": str(result.reservationOrderId) if result.reservationOrderId is not None else None,
+            "waitlistEntryId": str(result.waitlistEntryId) if result.waitlistEntryId is not None else None,
+        } if result is not None else None,
+        "error": {"code": error.code, "message": error.message} if error is not None else None,
+    }
 
 
 NO_STORE = {"Cache-Control": "no-store"}
@@ -82,8 +206,48 @@ UPSTREAM_ERRORS = {
 
 
 class LocalHubApiError(HTTPException):
-    def __init__(self, status_code: int) -> None:
-        super().__init__(status_code, UPSTREAM_ERRORS[status_code], headers=NO_STORE)
+    def __init__(self, status_code: int, detail: str | None = None) -> None:
+        super().__init__(
+            status_code, UPSTREAM_ERRORS[status_code] if detail is None else detail, headers=NO_STORE
+        )
+
+
+ACTION_BUSINESS_ERRORS = {
+    400: "操作请求参数不合法",
+    404: "操作记录不存在",
+    409: "当前操作状态不允许此操作",
+}
+
+
+class _JavaBusinessError(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
+    code: int
+    message: str
+
+
+def _action_error_detail(response: httpx.Response, access_token: str | None) -> str:
+    fallback = ACTION_BUSINESS_ERRORS[response.status_code]
+    try:
+        error = _JavaBusinessError.model_validate_json(response.content)
+    except ValidationError:
+        return fallback
+    if error.code != response.status_code:
+        return fallback
+    message = "".join(char for char in error.message if category(char) not in {"Cc", "Cf", "Cs"}).strip()
+    if not message or (access_token and access_token in message):
+        return fallback
+    return message[:200]
+
+
+def canonical_action_id(action_id: str) -> str:
+    try:
+        canonical = str(UUID(action_id))
+        if canonical == action_id.lower():
+            return canonical
+    except ValueError:
+        pass
+    raise LocalHubApiError(400, detail="操作ID格式不正确")
 
 
 # 解析响应体
@@ -185,15 +349,61 @@ class LocalHubClient:
         unread_count = _read_data(unread_response, JavaResponse[int])
         return {**page, "unreadCount": unread_count}
 
+    async def prepare_agent_action(
+        self,
+        access_token: str,
+        *,
+        prepare_request_id: str,
+        action_type: PrepareActionType,
+        session_id: int,
+    ) -> AgentActionSnapshot:
+        return await self._action_request(
+            "POST", "/api/agent-actions", access_token,
+            payload={
+                "prepareRequestId": prepare_request_id,
+                "actionType": action_type,
+                "sessionId": session_id,
+            },
+        )
+
+    async def get_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:
+        return await self._action_request(
+            "GET", f"/api/agent-actions/{canonical_action_id(action_id)}", access_token
+        )
+
+    async def confirm_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:
+        return await self._action_request(
+            "POST", f"/api/agent-actions/{canonical_action_id(action_id)}/confirm", access_token
+        )
+
+    async def reject_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:
+        return await self._action_request(
+            "POST", f"/api/agent-actions/{canonical_action_id(action_id)}/reject", access_token
+        )
+
+    async def _action_request(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        access_token: str,
+        *,
+        payload: dict[str, str | int] | None = None,
+    ) -> AgentActionSnapshot:
+        response = await self._request(
+            method, path, access_token=access_token, payload=payload, action_request=True
+        )
+        return to_public_action_snapshot(_read_data(response, JavaResponse[JavaAgentAction]))
+
     async def _request(
         self,
         method: Literal["GET", "POST"],
         path: str,
         *,
         access_token: str | None = None,
-        payload: dict[str, str] | None = None,
+        payload: dict[str, str | int] | None = None,
         params: dict[str, str | int | None] | None = None,
         allow_not_found: bool = False,
+        action_request: bool = False,
     ) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"} if access_token is not None else None
         # 省略未提供的筛选值，保留 isRead=0 这样的有效参数。
@@ -210,8 +420,10 @@ class LocalHubClient:
 
         if response.status_code == 200:
             return response
-        # 只使用固定错误文案，上游响应体可能含凭据。
         status = response.status_code
+        if action_request and status in ACTION_BUSINESS_ERRORS:
+            raise LocalHubApiError(status, detail=_action_error_detail(response, access_token))
+        # 只使用固定错误文案，上游响应体可能含凭据。
         if status in {400, 401, 503, 504} or (status == 404 and allow_not_found):
             raise LocalHubApiError(status)
         raise LocalHubApiError(502)

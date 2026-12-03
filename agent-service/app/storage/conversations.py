@@ -95,6 +95,7 @@ class ConversationStore:
                     await self._db.rollback()
                 raise
 
+    # 创建新会话            
     async def create_conversation(self, owner_user_id: str) -> ConversationSummary:
         conversation_id = str(uuid4())
         async with self._write_transaction():
@@ -110,7 +111,8 @@ class ConversationStore:
         return ConversationSummary(
             conversationId=conversation_id, createdAt=created_at, updatedAt=created_at
         )
-
+    
+    # 列出所有会话记录
     async def list_conversations(self, owner_user_id: str) -> list[ConversationSummary]:
         async with self._lock:
             rows = await self._db.execute_fetchall(
@@ -123,14 +125,20 @@ class ConversationStore:
             )
         return [_summary(row) for row in rows]
 
+    # 判断是否是本人的会话
     async def owns_conversation(self, conversation_id: str, owner_user_id: str) -> bool:
         async with self._lock:
             async with self._db.execute(
-                "SELECT 1 FROM conversations WHERE conversation_id = ? AND owner_user_id = ?",
+                """
+                SELECT 1 FROM conversations 
+                WHERE conversation_id = ? 
+                    AND owner_user_id = ?
+                """,
                 (conversation_id, owner_user_id),
             ) as cursor:
                 return await cursor.fetchone() is not None
-
+    
+    # 获取会话的详细历史消息
     async def get_conversation_detail(
         self, conversation_id: str, owner_user_id: str
     ) -> ConversationDetail | None:
@@ -169,6 +177,7 @@ class ConversationStore:
         ]
         return ConversationDetail(**_summary(conversation), messages=messages)
 
+    # 添加对话中的新消息
     async def append_message(
         self,
         conversation_id: str,

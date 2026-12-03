@@ -6,17 +6,20 @@ from langchain_core.messages import SystemMessage
 from app.agent.state import AgentState
 
 
-# Windows 上的 Python 可能没有 IANA 时区库，当前上海业务时间固定采用 UTC+08:00。
+# 当前业务时间固定采用 UTC+08:00。
 SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
-
+# 建立系统提示词
 def build_system_message(state: AgentState) -> SystemMessage:
     today = datetime.now(SHANGHAI_TIMEZONE).date().isoformat()
     activities = json.dumps(state.get("candidate_activities", []), ensure_ascii=False)
     sessions = json.dumps(state.get("candidate_sessions", []), ensure_ascii=False)
     return SystemMessage(content=f"""\
-你是 LocalHub 的只读查询助手。今天是 {today}，时区是 Asia/Shanghai。
-你可以查询活动、场次和当前用户的预约、候补、通知。预约、取消、确认等写操作不在你的职责内。
+你是 LocalHub 的活动助手。今天是 {today}，时区是 Asia/Shanghai。
+你可以查询活动、场次和当前用户的预约、候补、通知，可以用 prepare_action 为普通预约和申请候补准备确认卡片，用 get_action_status 查询操作状态。
+你不能确认、拒绝或直接提交预约或候补。用户发来「确认」「取消」或「帮我下单」等文字不会使操作生效。有待确认的卡片时，请提醒用户点击卡片上的确认或取消按钮。
+调用 prepare_action 前须确定具体的 sessionId，有疑问时通过 get_activity_detail 核对。按用户的明确意图选择普通预约 RESERVE 或申请候补 JOIN_WAITLIST，不得自行切换操作类型。
+准备失败时，如实说明工具返回的业务原因，并给出对应的下一步。场次满额时可以询问用户是否要申请候补，由用户决定后再准备新卡片。
 实时业务事实以本轮工具返回为准。不得编造活动、场次、名额或查询结果，遇到错误要明确说明。
 用户缺少地区、时间等关键条件且有歧义时，先向用户追问。用户明确要搜索时，用已给出的筛选条件查询。
 

@@ -1,7 +1,8 @@
 import asyncio
 import json
 from datetime import datetime
-from typing import Literal, Protocol
+from re import A
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import httpx
@@ -14,17 +15,20 @@ from langgraph.graph.state import CompiledStateGraph
 from openai import APIStatusError, APITimeoutError, RateLimitError
 
 from app.agent.prompts import SHANGHAI_TIMEZONE, build_system_message
-from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState
+from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState, ConfirmationCard
 from app.clients.localhub import LocalHubApiError
 from app.config import Settings
-from app.tools.read_tools import TOOL_DEFINITIONS, execute_read_tool
+from app.tools.action_tools import ACTION_TOOL_DEFINITIONS, ACTION_TOOLS, execute_action_tool
+from app.tools.read_tools import TOOL_DEFINITIONS as READ_TOOL_DEFINITIONS
+from app.tools.read_tools import execute_read_tool
 
 
 MAX_TOOL_ROUNDS = 4
 MODEL_MESSAGE_LIMIT = 12
 TOOL_LIMIT_ANSWER = "本轮查询已达到工具调用轮数上限，请缩小查询条件或指定一个具体活动。"
+TOOL_DEFINITIONS = [*READ_TOOL_DEFINITIONS, *ACTION_TOOL_DEFINITIONS]
 
-
+# 大模型最小接口协议，有 bind_tools 这个方法就算实现了这个接口
 class ChatModel(Protocol):
     def bind_tools(self, tools: list[dict]) -> Runnable: ...
 
@@ -37,18 +41,21 @@ class AgentModelError(Exception):
         self.retryable = retryable
 
 
+# 准备上下文
 def prepare_context(state: AgentState) -> dict:
-    # 首轮没有候选，从空列表开始。追问时继续使用上一轮保存的候选。
+    # 首轮没有候选，从空列表开始。追问时继续使用上一轮保存的候选
     return {
         "candidate_activities": state.get("candidate_activities", []),
         "candidate_sessions": state.get("candidate_sessions", []),
         "tool_rounds": 0,
         "turn_activity_cards": [],
+        "turn_confirmation_card": None,
         "final_answer": "",
         "finish_reason": "completed",
     }
 
 
+# 上下文裁剪
 def _model_message_window(messages: list[AnyMessage]) -> list[AnyMessage]:
     start = max(0, len(messages) - MODEL_MESSAGE_LIMIT)
     window = []
@@ -65,7 +72,7 @@ def _model_message_window(messages: list[AnyMessage]) -> list[AnyMessage]:
         message = messages[index]
         index += 1
         if isinstance(message, ToolMessage):
-            continue  # 窗口切掉了发起调用的消息，不能单独传工具结果。
+            continue  # 窗口切掉了发起调用的消息，不能单独传工具结果
         if isinstance(message, AIMessage) and (message.tool_calls or message.invalid_tool_calls):
             calls = [*message.tool_calls, *message.invalid_tool_calls]
             results = []
@@ -81,14 +88,19 @@ def _model_message_window(messages: list[AnyMessage]) -> list[AnyMessage]:
             window.append(message)
     return window
 
-
-def _model_reply_for_checkpoint(reply: AIMessage) -> AIMessage:
-    # 只保存对话文字和受控工具调用，省去模型供应商的原始响应与元数据。
-    used_ids = set()
+# 把原始响应变成干净、ID 唯一、可安全存入 SQLite 且可配合下游纠错的标准 AIMessage
+def _model_reply_for_checkpoint(reply: AIMessage, messages: list[AnyMessage]) -> AIMessage:
+    # 只保存对话文字和受控工具调用，省去模型供应商的原始响应与元数据
+    # 准备请求 ID 基于工具调用 ID，因此同一会话里不同调用也不能重用 ID。
+    used_ids = {
+        call["id"]
+        for message in messages if isinstance(message, AIMessage)
+        for call in [*message.tool_calls, *message.invalid_tool_calls]
+    }
 
     def call_id(value: str | None) -> str:
         if not value or value in used_ids:
-            value = f"call_{uuid4().hex}"
+            value = f"call_{uuid4().hex}" # 32 位无横线 UUID
         used_ids.add(value)
         return value
 
@@ -99,53 +111,70 @@ def _model_reply_for_checkpoint(reply: AIMessage) -> AIMessage:
             {
                 "id": call_id(call["id"]),
                 "name": call["name"] or "unknown_tool",
-                "args": "{}",  # 纠错时用合法占位 JSON，解析失败的原文不进入历史。
+                "args": "{}",  # 纠错时用合法占位 JSON，解析失败的原文不进入历史
             }
             for call in reply.invalid_tool_calls
         ],
     )
 
-
+# 动态边可以通过一个函数判断当前的状态，然后动态地决定下一步应该跳转到哪个节点
 def _after_model(state: AgentState) -> Literal["run_tools", "finalize_response"]:
     latest = state["messages"][-1]
-    if (latest.tool_calls or latest.invalid_tool_calls) and state["tool_rounds"] < MAX_TOOL_ROUNDS:
+    if isinstance(latest, AIMessage) and (latest.tool_calls or latest.invalid_tool_calls) and state["tool_rounds"] < MAX_TOOL_ROUNDS:
         return "run_tools"
     return "finalize_response"
 
-
+# 统一时区
 def _shanghai_iso(local_time: str) -> str:
-    # Java LocalDateTime 不带偏移。对浏览器输出 ISO 8601 时补上本地偏移。
+    # Java 的 LocalDateTime 不带偏移。对浏览器输出 ISO 8601 时补上本地偏移。
     if local_time[10:11] != "T":
         raise LocalHubApiError(502)
     try:
         timestamp = datetime.fromisoformat(local_time)
     except ValueError:
         raise LocalHubApiError(502) from None
+    
     if timestamp.tzinfo is not None:
         raise LocalHubApiError(502)
+    
     return timestamp.replace(tzinfo=SHANGHAI_TIMEZONE).isoformat()
 
-
+# 调用工具
 async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
-    # configurable 传递本次请求的运行参数，不属于 AgentState 的持久化字段。
-    runtime: AgentRuntimeContext = config["configurable"]["runtime"]
-    if runtime.emit_status:
-        runtime.emit_status("reading", "正在查询 LocalHub 数据")
-
+    # configurable 传递本次请求的运行参数，不属于 AgentState 的持久化字段
+    configurable = config.get("configurable")
+    if not configurable or "runtime" not in configurable:
+        raise RuntimeError("缺少 Agent 运行上下文")
+    
+    runtime: AgentRuntimeContext = configurable["runtime"]
     latest = state["messages"][-1]
-    updates = {"tool_rounds": state["tool_rounds"] + 1}
+    if not isinstance(latest, AIMessage): return {}
+
+    updates: dict[str, Any] = {"tool_rounds": state["tool_rounds"] + 1}
     tool_messages = []
+    # 多次查看活动详情，转为字典以实现覆盖旧卡片和卡片去重
     turn_cards = {card["sessionId"]: card for card in state["turn_activity_cards"]}
+    confirmation_card = state.get("turn_confirmation_card")
     for call in [*latest.tool_calls, *latest.invalid_tool_calls]:
         name, args = call["name"], call["args"]
         if isinstance(args, dict):
             try:
-                result = await execute_read_tool(name, args, runtime)
+                if runtime.emit_status:
+                    if name == "prepare_action":
+                        runtime.emit_status("preparing", "正在准备确认卡片")
+                    else:
+                        runtime.emit_status("reading", "正在查询数据")
+                if name in ACTION_TOOLS:
+                    result = await execute_action_tool(
+                        name, args, runtime, tool_call_id=call["id"], turn_confirmation_card=confirmation_card
+                    )
+                else:
+                    result = await execute_read_tool(name, args, runtime)
             except LocalHubApiError:
-                raise  # 包括 Java 401，终止本轮，由 SSE 层发出错误。
+                raise  # 包括 Java 401，终止本轮，由 SSE 层发出错误
             except Exception:
-                # LangGraph 会持久化节点异常的摘要，因此也在节点边界固定错误文案。
-                raise RuntimeError("读取 LocalHub 数据时发生错误") from None
+                # LangGraph 会持久化节点异常的摘要，因此也在节点边界固定错误文案
+                raise RuntimeError("执行工具时发生错误") from None
         else:
             result = {"error": {
                 "code": "INVALID_TOOL_ARGUMENTS",
@@ -158,6 +187,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
             tool_call_id=call["id"],
             status="error" if "error" in result else "success",
         ))
+        # error 情况
         if "data" not in result:
             continue
 
@@ -175,7 +205,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                 }
                 for position, activity in enumerate(data["records"], start=1)
             ]
-            updates["candidate_sessions"] = []
+            updates["candidate_sessions"] = [] # 新候选活动列表，旧的场次就要全部清空
         elif name == "get_activity_detail":
             cards: list[ActivityCard] = [
                 {
@@ -201,25 +231,42 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                 for position, card in enumerate(cards, start=1)
             ]
             turn_cards.update({card["sessionId"]: card for card in cards})
+            
             if runtime.emit_cards:
                 runtime.emit_cards(cards)
+        elif name == "prepare_action" and data["status"] == "PENDING":
+            confirmation_card = ConfirmationCard(
+                actionId=data["actionId"],
+                actionType=data["actionType"],
+                sessionId=data["sessionId"],
+                activityTitle=data["card"]["activityTitle"],
+                startsAt=data["card"]["startsAt"],
+                endsAt=data["card"]["endsAt"],
+                expiresAt=data["expiresAt"],
+                summary=data["card"]["summary"],
+            )
+            if runtime.emit_confirmation_card:
+                runtime.emit_confirmation_card(confirmation_card)
 
     updates["messages"] = tool_messages
     updates["turn_activity_cards"] = list(turn_cards.values())
+    updates["turn_confirmation_card"] = confirmation_card
     return updates
 
-
+# 完成最后的回复
 def finalize_response(state: AgentState) -> dict:
     latest = state["messages"][-1]
-    if latest.tool_calls or latest.invalid_tool_calls:
-        answer = TOOL_LIMIT_ANSWER
+    awaiting_confirmation = state.get("turn_confirmation_card") is not None
+    if isinstance(latest, AIMessage) and (latest.tool_calls or latest.invalid_tool_calls):
+        answer = "已准备确认卡片，请点击卡片上的确认或取消按钮。" if awaiting_confirmation else TOOL_LIMIT_ANSWER
     else:
-        answer = latest.text.strip() or "本轮未得到可展示的回复，请换个问法或稍后重试。"
+        answer = latest.text.strip() or "本轮未得到可展示的回复，请换个问题或稍后重试。"
+    
     return {
-        # 同 ID 覆盖最后一条 AI 消息，使下轮历史保留实际发给用户的答复。
+        # 同 ID 覆盖最后一条需回复消息，使下轮历史保留实际发给用户的答复
         "messages": [AIMessage(id=latest.id, content=answer)],
         "final_answer": answer,
-        "finish_reason": "completed",
+        "finish_reason": "awaiting_confirmation" if awaiting_confirmation else "completed",
     }
 
 
@@ -229,14 +276,16 @@ def build_agent_graph(
     bound_model = None
 
     async def call_model(state: AgentState) -> dict:
-        nonlocal bound_model
+        nonlocal bound_model  # 内部函数想修改外层函数的局部变量时必须声明 nonlocal
         try:
             if bound_model is None:
                 model = chat_model
                 if model is None:
                     if not settings.dashscope_base_url or not settings.dashscope_api_key:
                         raise AgentModelError(
-                            "MODEL_NOT_CONFIGURED", "对话模型尚未配置，请联系管理员。", False
+                            "MODEL_NOT_CONFIGURED",
+                            "对话模型尚未配置，请联系管理员。",
+                            False
                         )
                     model = ChatOpenAI(
                         model=settings.llm_model,
@@ -250,7 +299,8 @@ def build_agent_graph(
             messages = [build_system_message(state), *_model_message_window(state["messages"])]
             async with asyncio.timeout(settings.llm_timeout_seconds):
                 reply = await bound_model.ainvoke(messages)
-            return {"messages": [_model_reply_for_checkpoint(reply)]}
+            return {"messages": [_model_reply_for_checkpoint(reply, state["messages"])]}
+        
         except AgentModelError:
             raise
         except (TimeoutError, APITimeoutError, httpx.TimeoutException):
@@ -268,6 +318,8 @@ def build_agent_graph(
                 "MODEL_ERROR", "对话模型暂时不可用，请稍后重试。", True
             ) from None
 
+# 每个节点都是一个接收当前状态作为输入、并返回一个更新后的状态作为输出的 Python 函数。节点是执行具体工作的单元。
+# 边负责连接节点，定义工作流的方向。
     graph = StateGraph(AgentState)
     graph.add_node("prepare_context", prepare_context)
     graph.add_node("call_model", call_model)
@@ -275,7 +327,7 @@ def build_agent_graph(
     graph.add_node("finalize_response", finalize_response)
     graph.add_edge(START, "prepare_context")
     graph.add_edge("prepare_context", "call_model")
-    graph.add_conditional_edges("call_model", _after_model)
+    graph.add_conditional_edges("call_model", _after_model) 
     graph.add_edge("run_tools", "call_model")
     graph.add_edge("finalize_response", END)
     return graph.compile(checkpointer=checkpointer)

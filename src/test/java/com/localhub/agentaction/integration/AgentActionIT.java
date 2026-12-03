@@ -423,23 +423,131 @@ class AgentActionIT {
     }
 
     @Test
-    void confirmLeavesJoinWaitlistActionPending() throws Exception {
+    void confirmCreatesWaitlistEntryAndReturnsPersistedSnapshotOnRetry() throws Exception {
         jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
         String bearer = bearer(userId, 0L);
-        var response = mvc.perform(prepareRequest(bearer, "join-waitlist-confirm", sessionId, "JOIN_WAITLIST"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.status").value("PENDING"))
-                .andReturn().getResponse();
-        String actionId = json.readTree(response.getContentAsByteArray()).path("data").path("actionId").asString();
+        String actionId = prepareWaitlist(bearer, "join-waitlist-confirm");
+
+        JsonNode snapshot = confirm(bearer, actionId);
+
+        assertPersistedWaitlist(snapshot);
+        assertEquals(snapshot, confirm(bearer, actionId));
+        assertEquals(1, waitlistCount());
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void eightConcurrentWaitlistConfirmsReturnOneSucceededSnapshot() throws Exception {
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareWaitlist(bearer, "concurrent-waitlist-confirm");
+
+        List<JsonNode> snapshots = concurrentConfirms(Collections.nCopies(8, bearer), Collections.nCopies(8, actionId));
+
+        JsonNode first = snapshots.getFirst();
+        assertPersistedWaitlist(first);
+        for (JsonNode snapshot : snapshots) {
+            assertEquals(first, snapshot);
+        }
+        assertEquals(1, waitlistCount());
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void failedReserveRequiresAnExplicitNewWaitlistAction() throws Exception {
+        jdbc.update("UPDATE activity_session SET capacity = 1, remaining_capacity = 1 WHERE id = ?", sessionId);
+        String bearer = bearer(userId, 0L);
+        String otherBearer = bearer(otherUserId, 0L);
+        String reserve = prepareReserve(bearer, "reserve-before-last-seat-taken");
+        String otherReserve = prepareReserve(otherBearer, "take-last-seat");
+        assertPersistedReservation(confirm(otherBearer, otherReserve), otherUserId);
+        assertEquals(0, remainingCapacity());
+
+        JsonNode failed = confirm(bearer, reserve);
+
+        assertEquals("RESERVE", failed.path("actionType").asString());
+        assertPersistedFailure(failed);
+        assertEquals(0, waitlistCount());
+        assertEquals(1, orderCount());
+
+        String waitlist = prepareWaitlist(bearer, "explicit-waitlist-after-reserve-failed");
+        assertPersistedWaitlist(confirm(bearer, waitlist));
+        assertEquals(1, waitlistCount());
+        assertEquals(1, orderCount());
+        assertEquals(failed, confirm(bearer, reserve));
+    }
+
+    @Test
+    void waitlistConfirmFailsWithoutReservingWhenASeatBecomesAvailable() throws Exception {
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareWaitlist(bearer, "waitlist-before-seat-freed");
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 1 WHERE id = ?", sessionId);
+
+        JsonNode snapshot = confirm(bearer, actionId);
+
+        assertEquals("JOIN_WAITLIST", snapshot.path("actionType").asString());
+        assertPersistedFailure(snapshot);
+        assertTrue(snapshot.path("error").path("message").asString().contains("请直接预约"));
+        assertEquals(0, orderCount());
+        assertEquals(0, waitlistCount());
+    }
+
+    @Test
+    void waitlistConfirmPersistsFailureWhenSessionSwitchesToHotMode() throws Exception {
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareWaitlist(bearer, "hot-mode-waitlist-confirm");
+        switchToHotMode();
+
+        JsonNode snapshot = confirm(bearer, actionId);
+
+        assertPersistedFailure(snapshot);
+        assertTrue(snapshot.path("error").path("message").asString().contains("热点模式"));
+        assertEquals(0, waitlistCount());
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void staleJwtCannotPersistWaitlistFailureWhenSessionSwitchesToHotMode() throws Exception {
+        jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
+        String staleBearer = bearer(userId, 0L);
+        String actionId = prepareWaitlist(staleBearer, "stale-hot-waitlist-confirm");
+        switchToHotMode();
+        changePassword();
+
+        assertUnauthorizedConfirm(staleBearer, actionId);
+
+        assertEquals("PENDING", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, waitlistCount());
+        assertEquals(0, orderCount());
+    }
+
+    @Test
+    void confirmRefusesCancellationAndStillChecksTheAccountVersion() throws Exception {
+        String actionId = UUID.randomUUID().toString();
+        String bearer = bearer(userId, 0L);
+        jdbc.update("""
+                INSERT INTO agent_action
+                    (id, user_id, prepare_request_id, action_type, session_id, target_id,
+                     summary_json, expires_at, created_at, updated_at)
+                VALUES (?, ?, 'unsupported-cancellation', 'CANCEL_RESERVATION', ?, 1,
+                        JSON_OBJECT(), UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))
+                """, actionId, userId, sessionId);
 
         mvc.perform(confirmRequest(bearer, actionId))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value("当前版本暂不支持确认该操作类型"));
-
         assertEquals("PENDING", storedStatus(actionId));
         assertNull(storedConfirmedAt(actionId));
-        assertEquals(0, jdbc.queryForObject(
-                "SELECT COUNT(*) FROM waitlist_entry WHERE session_id = ?", Integer.class, sessionId));
+
+        changePassword();
+        assertUnauthorizedConfirm(bearer, actionId);
+        assertEquals("PENDING", storedStatus(actionId));
+        assertNull(storedConfirmedAt(actionId));
+        assertEquals(0, waitlistCount());
+        assertEquals(0, orderCount());
     }
 
     private long insertUser(String name, String passwordHash) {
@@ -491,6 +599,14 @@ class AgentActionIT {
 
     private String prepareReserve(String bearer, String requestId) throws Exception {
         return prepare(bearer, requestId, sessionId).path("actionId").asString();
+    }
+
+    private String prepareWaitlist(String bearer, String requestId) throws Exception {
+        var response = mvc.perform(prepareRequest(bearer, requestId, sessionId, "JOIN_WAITLIST"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("PENDING"))
+                .andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).path("data").path("actionId").asString();
     }
 
     private MockHttpServletRequestBuilder confirmRequest(String bearer, String actionId) {
@@ -545,6 +661,18 @@ class AgentActionIT {
                 """, Integer.class, orderId, sessionId, ownerId));
     }
 
+    private void assertPersistedWaitlist(JsonNode snapshot) {
+        assertEquals("JOIN_WAITLIST", snapshot.path("actionType").asString());
+        assertEquals("SUCCEEDED", snapshot.path("status").asString());
+        assertPersistedConfirmation(snapshot);
+        JsonNode result = snapshot.path("result");
+        assertTrue(result.path("reservationOrderId").isNull());
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM waitlist_entry
+                WHERE id = ? AND session_id = ? AND user_id = ? AND status = 'WAITING'
+                """, Integer.class, result.path("waitlistEntryId").asLong(), sessionId, userId));
+    }
+
     private void assertPersistedFailure(JsonNode snapshot) {
         assertEquals("FAILED", snapshot.path("status").asString());
         assertEquals("CONFLICT", snapshot.path("error").path("code").asString());
@@ -569,6 +697,10 @@ class AgentActionIT {
 
     private int orderCount() {
         return jdbc.queryForObject("SELECT COUNT(*) FROM reservation_order WHERE session_id = ?", Integer.class, sessionId);
+    }
+
+    private int waitlistCount() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM waitlist_entry WHERE session_id = ?", Integer.class, sessionId);
     }
 
     private int remainingCapacity() {

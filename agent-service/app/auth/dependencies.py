@@ -64,7 +64,7 @@ def invalid_session(request: Request, session_id: str | None) -> HTTPException:
 # 确认Orgin合法性：当前请求资源所在页面的协议和域名
 async def require_allowed_origin(request: Request) -> None:
     settings: Settings = request.app.state.settings
-    origin = request.headers.get("origin", "").removesuffix("/")
+    origin = request.headers.get("origin", "")
     allowed_origins = {value.removesuffix("/") for value in settings.allowed_origins}
     if not origin or origin == "null" or origin not in allowed_origins:
         raise HTTPException(403, "请求来源不受信任", headers=NO_STORE)

@@ -25,7 +25,11 @@ import com.localhub.reservation.mapper.ReservationOrderMapper;
 import com.localhub.reservation.service.ReservationService;
 import com.localhub.venue.domain.Venue;
 import com.localhub.venue.mapper.VenueMapper;
+import com.localhub.waitlist.domain.WaitlistStatus;
+import com.localhub.waitlist.dto.CreateWaitlistRequest;
+import com.localhub.waitlist.dto.WaitlistResponse;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
+import com.localhub.waitlist.service.WaitlistService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -94,6 +98,7 @@ class AgentActionServiceImplTest {
     private static final String ACTION_ID = "589a6888-06fe-47a0-b554-c0761fd9d121";
     private static final String AUTH_VERSION = "7";
     private static final long RESERVATION_ID = 88L;
+    private static final long WAITLIST_ENTRY_ID = 89L;
     private static final Instant NOW = Instant.parse("2026-12-02T02:00:00.123456789Z");
     private static final Instant STORED_NOW = NOW.truncatedTo(ChronoUnit.MILLIS);
     private static final Clock CLOCK = Clock.fixed(NOW, ZoneId.of("Asia/Shanghai"));
@@ -101,6 +106,7 @@ class AgentActionServiceImplTest {
     private static final LocalDateTime UPDATED_AT = utc(STORED_NOW);
     private static final PrepareAgentActionRequest RESERVE_REQUEST = request(RESERVE);
     private static final CreateReservationRequest RESERVATION_REQUEST = new CreateReservationRequest(SESSION_ID);
+    private static final CreateWaitlistRequest WAITLIST_REQUEST = new CreateWaitlistRequest(SESSION_ID);
 
     @Mock
     private AgentActionMapper actions;
@@ -117,6 +123,8 @@ class AgentActionServiceImplTest {
     @Mock
     private ReservationService reservationService;
     @Mock
+    private WaitlistService waitlistService;
+    @Mock
     private AccountWriteGuard accountWriteGuard;
     @Mock
     private PlatformTransactionManager transactions;
@@ -131,7 +139,7 @@ class AgentActionServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new AgentActionServiceImpl(actions, sessions, activities, venues,
-                reservations, waitlist, reservationService, accountWriteGuard,
+                reservations, waitlist, reservationService, waitlistService, accountWriteGuard,
                 json, CLOCK, transactions, TTL_SECONDS, LOW_CAPACITY_THRESHOLD);
     }
 
@@ -561,7 +569,7 @@ class AgentActionServiceImplTest {
         order.verify(actions).markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT);
         order.verify(transactions).commit(transaction);
         verifyNoMoreInteractions(actions, transactions, reservationService);
-        verifyNoInteractions(accountWriteGuard);
+        verifyNoInteractions(accountWriteGuard, waitlistService);
         assertAll(
                 () -> assertEquals(ACTION_ID, response.actionId()),
                 () -> assertEquals(SUCCEEDED, response.status()),
@@ -570,6 +578,81 @@ class AgentActionServiceImplTest {
                 () -> assertEquals(STORED_NOW, response.confirmedAt()),
                 () -> assertEquals(UPDATED_AT, row.getUpdatedAt())
         );
+    }
+
+    @Test
+    void confirmCommitsWaitlistAndSuccessSnapshotInTheSameTransaction() {
+        var row = pendingWaitlistAction();
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION))
+                .thenReturn(new WaitlistResponse(WAITLIST_ENTRY_ID, SESSION_ID,
+                        WaitlistStatus.WAITING, BUSINESS_NOW, null, null));
+        var result = new AgentActionResult(null, WAITLIST_ENTRY_ID);
+        String resultJson = json.writeValueAsString(result);
+        when(actions.markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        var order = inOrder(actions, transactions, waitlistService);
+        verifyConfirmLock(order);
+        order.verify(waitlistService).apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION);
+        order.verify(actions).markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT);
+        order.verify(transactions).commit(transaction);
+        verifyNoMoreInteractions(actions, transactions, waitlistService);
+        verifyNoInteractions(accountWriteGuard, reservationService);
+        assertEquals(SUCCEEDED, response.status());
+        assertEquals(result, response.result());
+        assertNull(response.error());
+        assertEquals(STORED_NOW, response.confirmedAt());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ErrorCode.class, names = {"CONFLICT", "NOT_FOUND"})
+    void confirmRecordsWaitlistFailureOnlyAfterTheExecutionTransactionRollsBack(ErrorCode code) {
+        var row = pendingWaitlistAction();
+        var failure = new BusinessException(code);
+        when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION)).thenThrow(failure);
+        when(actions.markFailed(ACTION_ID, USER_ID, code.name(), failure.getMessage(), UPDATED_AT, UPDATED_AT))
+                .thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        var order = inOrder(transactions, actions, waitlistService, accountWriteGuard);
+        verifyConfirmLock(order);
+        order.verify(waitlistService).apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION);
+        order.verify(transactions).rollback(transaction);
+        verifyConfirmLock(order);
+        order.verify(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+        order.verify(actions).markFailed(ACTION_ID, USER_ID, code.name(), failure.getMessage(), UPDATED_AT, UPDATED_AT);
+        order.verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, waitlistService, accountWriteGuard);
+        verifyNoInteractions(reservationService);
+        assertEquals(FAILED, response.status());
+        assertEquals(new AgentActionError(code.name(), failure.getMessage()), response.error());
+        assertNull(response.result());
+    }
+
+    @ParameterizedTest
+    @MethodSource("unresolvedExecutionFailures")
+    void confirmPropagatesOtherWaitlistFailuresWithoutOpeningTheFailureTransaction(RuntimeException failure) {
+        var row = pendingWaitlistAction();
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(RuntimeException.class, () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        var order = inOrder(actions, transactions, waitlistService);
+        verifyConfirmLock(order);
+        order.verify(waitlistService).apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION);
+        order.verify(transactions).rollback(transaction);
+        verifyNoMoreInteractions(actions, transactions, waitlistService);
+        verifyNoInteractions(accountWriteGuard, reservationService);
+        assertEquals(PENDING, row.getStatus());
+        assertNull(row.getConfirmedAt());
     }
 
     @ParameterizedTest
@@ -607,7 +690,7 @@ class AgentActionServiceImplTest {
     }
 
     @ParameterizedTest
-    @MethodSource("unresolvedReservationFailures")
+    @MethodSource("unresolvedExecutionFailures")
     void confirmPropagatesOtherFailuresWithoutOpeningTheFailureTransaction(RuntimeException failure) {
         var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
         writeTransaction();
@@ -627,7 +710,7 @@ class AgentActionServiceImplTest {
         assertNull(row.getConfirmedAt());
     }
 
-    private static Stream<RuntimeException> unresolvedReservationFailures() {
+    private static Stream<RuntimeException> unresolvedExecutionFailures() {
         return Stream.of(
                 new BusinessException(ErrorCode.UNAUTHORIZED),
                 new BusinessException(ErrorCode.SERVICE_UNAVAILABLE),
@@ -761,17 +844,26 @@ class AgentActionServiceImplTest {
         assertNull(row.getConfirmedAt());
     }
 
-    @Test
-    void confirmChecksTheAccountBeforeRefusingAWaitlistAction() {
+    @ParameterizedTest
+    @EnumSource(value = AgentActionType.class, names = {"CANCEL_RESERVATION", "CANCEL_WAITLIST"})
+    void confirmChecksTheAccountBeforeRefusingACancellation(AgentActionType type) {
         var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
-        row.setActionType(JOIN_WAITLIST);
+        row.setActionType(type);
+        row.setTargetId(1L);
         writeTransaction();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
 
         assertConfirmFailure(ErrorCode.BAD_REQUEST, "当前版本暂不支持确认该操作类型");
 
         assertEquals(PENDING, row.getStatus());
+        assertNull(row.getConfirmedAt());
         verifyGuardedPhaseACommit();
+    }
+
+    private AgentAction pendingWaitlistAction() {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        row.setActionType(JOIN_WAITLIST);
+        return row;
     }
 
     private void assertConfirmFailure(ErrorCode code, String message) {
@@ -821,7 +913,7 @@ class AgentActionServiceImplTest {
     private void verifyGuardedPhaseACommit() {
         verifyPhaseAGuard().verify(transactions).commit(transaction);
         verifyNoMoreInteractions(actions, transactions, accountWriteGuard);
-        verifyNoInteractions(reservationService);
+        verifyNoInteractions(reservationService, waitlistService);
     }
 
     private InOrder verifyPhaseAGuard() {

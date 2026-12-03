@@ -11,7 +11,7 @@ public interface AgentActionService {
     /** 只读查询本人操作，并按当前时间计算展示状态 */
     AgentActionResponse get(long userId, String actionId);
 
-    /** 确认本人待确认的普通预约操作，并返回执行结果快照 */
+    /** 确认本人待确认的普通预约或申请候补操作，并返回执行结果快照 */
     AgentActionResponse confirm(long userId, String actionId, String authVersion);
 
     /** 拒绝本人待确认操作，提交过期状态后向调用方报告冲突 */

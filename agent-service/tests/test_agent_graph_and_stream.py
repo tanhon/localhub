@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
@@ -240,9 +240,9 @@ def stream(client, path: str, headers: dict[str, str], content: str) -> list[tup
     return parse_sse(response)
 
 
-def answer(events: list[tuple[str, dict]]) -> str:
+def answer(events: list[tuple[str, dict]], finish_reason: str = "completed") -> str:
     assert events[-1] == (
-        "done", {"messageId": events[0][1]["messageId"], "finishReason": "completed"},
+        "done", {"messageId": events[0][1]["messageId"], "finishReason": finish_reason},
     )
     return "".join(payload["delta"] for name, payload in events if name == "text_delta")
 
@@ -395,7 +395,16 @@ def test_read_tools_validate_project_and_never_persist_credentials(settings: Set
         definitions = {tool["function"]["name"]: tool["function"]["parameters"] for tool in model.tools}
         assert set(definitions) == {
             "list_categories", "search_activities", "get_activity_detail", "list_my_reservations",
-            "list_my_waitlists", "list_my_notifications",
+            "list_my_waitlists", "list_my_notifications", "prepare_action", "get_action_status",
+        }
+        for name, fields in (
+            ("prepare_action", {"action_type", "session_id"}), ("get_action_status", {"action_id"}),
+        ):
+            schema = definitions[name]
+            assert set(schema["properties"]) == set(schema["required"]) == fields
+            assert schema["additionalProperties"] is False
+        assert set(definitions["prepare_action"]["properties"]["action_type"]["enum"]) == {
+            "RESERVE", "JOIN_WAITLIST",
         }
         assert all(
             "user_id" not in schema.get("properties", {}) and "access_token" not in schema.get("properties", {})
@@ -734,3 +743,251 @@ def test_malformed_java_datetime_does_not_leak_in_stream_or_checkpoint(settings:
         assert answer(stream(client, path, headers, "再查羽毛球场次")) == "场次查询已恢复。"
         for file in settings.agent_sqlite_path.parent.iterdir():
             assert secret.encode() not in file.read_bytes(), file.name
+
+
+ACTION_ID = "a1111111-2222-4333-8444-555555555555"
+MISSING_ACTION_ID = "b1111111-2222-4333-8444-555555555555"
+ACTION_SESSION_ID = 9007199254740993
+ACTION_EXPIRES_AT = "2026-12-05T09:05:00Z"
+ACTION_START = "2026-12-05T10:00:00Z"
+ACTION_END = "2026-12-05T11:00:00Z"
+PREPARE_ARGS = {"action_type": "JOIN_WAITLIST", "session_id": ACTION_SESSION_ID}
+
+
+class MockActionLocalHub(MockLocalHub):
+    def __init__(self) -> None:
+        super().__init__()
+        self.prepare_failure: tuple[int, str] | None = None
+        self.action_requests: list[httpx.Request] = []
+        self.prepared: list[dict] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if not path.startswith("/api/agent-actions"):
+            return super().__call__(request)
+
+        self.action_requests.append(request)
+        assert request.url.host == "localhub.test"
+        assert request.headers["authorization"] == f"Bearer {JWT_A}"
+        assert not request.url.query
+        snapshot = {
+            "actionId": ACTION_ID, "actionType": "JOIN_WAITLIST", "sessionId": ACTION_SESSION_ID,
+            "targetId": None, "status": "PENDING", "expiresAt": ACTION_EXPIRES_AT,
+            "createdAt": "2026-12-05T09:00:00Z", "confirmedAt": None,
+            "card": {
+                "activityId": ACTIVITY_ID, "activityTitle": "羽毛球", "venueName": "社区体育馆",
+                "startsAt": ACTION_START, "endsAt": ACTION_END, "remainingCapacitySnapshot": 0,
+                "summary": "申请羽毛球活动候补",
+            },
+            "result": None, "error": None,
+        }
+        if path == "/api/agent-actions":
+            assert request.method == "POST"
+            self.prepared.append(json.loads(request.content))
+            if self.prepare_failure is not None:
+                status, message = self.prepare_failure
+                return httpx.Response(status, json={"code": status, "message": message})
+            return api_response(snapshot)
+
+        assert request.method == "GET" and not request.content
+        if path == f"/api/agent-actions/{MISSING_ACTION_ID}":
+            return httpx.Response(404, json={"code": 404, "message": "操作记录不存在"})
+        assert path == f"/api/agent-actions/{ACTION_ID}"
+        snapshot.update(
+            status="SUCCEEDED", confirmedAt="2026-12-05T09:01:00Z",
+            result={"waitlistEntryId": ORDER_ID, "reservationOrderId": None},
+        )
+        return api_response(snapshot)
+
+
+def test_action_tools_reject_invalid_arguments_before_transport(settings: Settings) -> None:
+    backend = MockActionLocalHub()
+    calls = [
+        *(("prepare_action", {**PREPARE_ARGS, "action_type": action_type})
+          for action_type in ("CANCEL_RESERVATION", "CANCEL_WAITLIST", "UNKNOWN")),
+        *(("prepare_action", {**PREPARE_ARGS, name: "forged"})
+          for name in ("prepare_request_id", "user_id", "access_token", "target_id")),
+        *(("prepare_action", {**PREPARE_ARGS, "session_id": value})
+          for value in (0, -1, True, "1", 2**63)),
+        ("get_action_status", {"action_id": "../reservations"}),
+        ("get_action_status", {"action_id": ACTION_ID.replace("-", "")}),
+        ("get_action_status", {"action_id": "invalid-uuid"}),
+    ]
+    batches = [ask(*calls[start:start + 5]) for start in range(0, len(calls), 5)]
+    model = ScriptedModel(*batches, AIMessage(content="请检查操作参数。"))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        events = stream(client, new_conversation(client, headers), headers, "尝试无效的操作")
+        assert answer(events) == "请检查操作参数。"
+        assert all(name != "confirmation_card" for name, _ in events)
+
+    for batch, messages in zip(batches, model.inputs[1:], strict=True):
+        call_ids = {call["id"] for call in batch.tool_calls}
+        errors = {
+            message.tool_call_id: json.loads(message.content)["error"]["code"]
+            for message in messages if isinstance(message, ToolMessage) and message.tool_call_id in call_ids
+        }
+        assert errors == dict.fromkeys(call_ids, "INVALID_TOOL_ARGUMENTS")
+    assert backend.action_requests == []
+
+
+def test_prepare_stream_emits_one_card_and_status_keeps_credentials_out_of_sqlite(
+    settings: Settings,
+) -> None:
+    backend = MockActionLocalHub()
+    prepare = ask(
+        ("prepare_action", PREPARE_ARGS),
+        ("prepare_action", {**PREPARE_ARGS, "session_id": ACTION_SESSION_ID + 1}),
+    )
+    model = ScriptedModel(
+        prepare,
+        ask(("prepare_action", PREPARE_ARGS)),
+        AIMessage(content="请点击卡片上的确认或取消按钮。"),
+        ask(
+            ("get_action_status", {"action_id": ACTION_ID}),
+            ("get_action_status", {"action_id": MISSING_ACTION_ID}),
+        ),
+        AIMessage(content="第一笔操作已成功，另一笔操作不存在。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "帮我准备这场羽毛球的候补")
+        assert answer(events, "awaiting_confirmation") == "请点击卡片上的确认或取消按钮。"
+        assert events[2] == ("status", {"stage": "preparing", "message": "正在准备确认卡片"})
+        assert events[3] == ("confirmation_card", {
+            "actionId": ACTION_ID, "actionType": "JOIN_WAITLIST",
+            "sessionId": str(ACTION_SESSION_ID), "activityTitle": "羽毛球",
+            "startsAt": ACTION_START, "endsAt": ACTION_END, "expiresAt": ACTION_EXPIRES_AT,
+            "summary": "申请羽毛球活动候补",
+        })
+        assert sum(name == "confirmation_card" for name, _ in events) == 1
+        assert backend.prepared == [{
+            "prepareRequestId": str(uuid5(
+                NAMESPACE_URL, f"localhub:prepare:{events[0][1]['conversationId']}:{prepare.tool_calls[0]['id']}",
+            )),
+            "actionType": "JOIN_WAITLIST",
+            "sessionId": ACTION_SESSION_ID,
+        }]
+        for messages in model.inputs[1:3]:
+            assert tool_result(messages, "prepare_action") == {"error": {
+                "code": "CONFIRMATION_ALREADY_PREPARED",
+                "message": "本轮已生成待确认卡片，请等待用户点击确认或取消。",
+            }}
+
+        status_events = stream(client, path, headers, "查询两笔操作的状态")
+        assert answer(status_events) == "第一笔操作已成功，另一笔操作不存在。"
+        assert status_events[2] == ("status", {"stage": "reading", "message": "正在查询数据"})
+        assert all(name != "confirmation_card" for name, _ in status_events)
+        status_results = [
+            json.loads(message.content) for message in model.inputs[-1]
+            if isinstance(message, ToolMessage) and message.name == "get_action_status"
+        ]
+        snapshot = status_results[0]["data"]
+        assert snapshot["sessionId"] == str(ACTION_SESSION_ID)
+        assert snapshot["card"]["activityId"] == str(ACTIVITY_ID)
+        assert snapshot["result"] == {"waitlistEntryId": str(ORDER_ID), "reservationOrderId": None}
+        assert status_results[1] == {"error": {"code": "ACTION_NOT_FOUND", "message": "操作记录不存在"}}
+
+        files = list(settings.agent_sqlite_path.parent.iterdir())
+        assert settings.agent_sqlite_path in files
+        assert any(file.name.endswith("-wal") and file.stat().st_size > 0 for file in files)
+        for secret in (JWT_A, headers["X-CSRF-Token"], client.cookies["localhub_agent_session"]):
+            assert secret not in repr(model.inputs)
+            for file in files:
+                assert secret.encode() not in file.read_bytes(), file.name
+
+
+def test_prepare_request_id_is_stable_for_replay_and_scoped_to_call_and_conversation() -> None:
+    from app.agent.state import AgentRuntimeContext
+    from app.clients.localhub import LocalHubClient
+    from app.tools.action_tools import execute_action_tool
+
+    async def exercise() -> None:
+        backend = MockActionLocalHub()
+        async with httpx.AsyncClient(
+            base_url="http://localhub.test", transport=httpx.MockTransport(backend),
+        ) as http_client:
+            for conversation_id, call_id in (
+                ("conversation-a", "call-a"), ("conversation-a", "call-a"),
+                ("conversation-a", "call-b"), ("conversation-b", "call-a"),
+            ):
+                runtime = AgentRuntimeContext(
+                    localhub_client=LocalHubClient(http_client),
+                    access_token=JWT_A,
+                    conversation_id=conversation_id,
+                )
+                result = await execute_action_tool("prepare_action", PREPARE_ARGS, runtime, tool_call_id=call_id)
+                assert result["data"]["status"] == "PENDING"
+
+        first, replay, new_call, new_conversation = [body["prepareRequestId"] for body in backend.prepared]
+        assert first == replay
+        assert len({first, new_call, new_conversation}) == 3
+        assert all(key.isascii() and len(key) <= 64 for key in (first, new_call, new_conversation))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("status", "message", "code"), [
+    (400, "操作类型有误", "INVALID_TOOL_ARGUMENTS"),
+    (404, "活动场次不存在", "ACTION_NOT_FOUND"),
+    (409, "场次名额不足", "ACTION_PREPARE_REJECTED"),
+])
+def test_prepare_business_error_reaches_model_without_card(
+    settings: Settings, status: int, message: str, code: str,
+) -> None:
+    backend = MockActionLocalHub()
+    backend.prepare_failure = (status, message)
+    model = ScriptedModel(
+        ask(("prepare_action", {**PREPARE_ARGS, "action_type": "RESERVE"})),
+        AIMessage(content=f"{message}。"),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        events = stream(client, new_conversation(client, headers), headers, "准备预约")
+
+    assert all(name != "confirmation_card" for name, _ in events)
+    assert answer(events) == f"{message}。"
+    assert tool_result(model.inputs[-1], "prepare_action") == {"error": {"code": code, "message": message}}
+    assert len(backend.action_requests) == 1
+
+
+def test_prepare_java_401_invalidates_session_after_opening_stream(settings: Settings) -> None:
+    backend = MockActionLocalHub()
+    backend.prepare_failure = (401, f"Java 原始认证错误 {JWT_A}")
+    model = ScriptedModel(ask(("prepare_action", PREPARE_ARGS)))
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        session_id = client.cookies["localhub_agent_session"]
+        path = new_conversation(client, headers)
+        events = stream(client, path, headers, "准备候补")
+        assert events[-1][0] == "error"
+        assert events[-1][1]["code"] == "SESSION_EXPIRED"
+        assert all(name != "confirmation_card" for name, _ in events)
+        assert JWT_A not in repr(events)
+        assert app.state.session_store.get(session_id) is None
+        request_count = len(backend.requests)
+        assert client.get(path).status_code == 401
+        assert len(backend.requests) == request_count
+        assert len(backend.action_requests) == 1
+        assert len(model.inputs) == 1
+
+
+def test_tool_round_limit_preserves_awaiting_confirmation(settings: Settings) -> None:
+    backend = MockActionLocalHub()
+    model = ScriptedModel(
+        ask(("prepare_action", PREPARE_ARGS)),
+        *(ask(("list_categories", {})) for _ in range(4)),
+    )
+    app = create_app(settings, transport=httpx.MockTransport(backend), chat_model=model)
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers = login(client)
+        events = stream(client, new_conversation(client, headers), headers, "准备候补并查询分类")
+
+    assert sum(name == "confirmation_card" for name, _ in events) == 1
+    assert answer(events, "awaiting_confirmation")
+    assert len(backend.action_requests) == 1

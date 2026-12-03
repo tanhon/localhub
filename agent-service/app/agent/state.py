@@ -7,7 +7,7 @@ from langgraph.graph.message import add_messages
 
 from app.clients.localhub import LocalHubClient
 
-
+# 上次展示的活动候选
 class CandidateActivity(TypedDict):
     position: int
     activityId: str
@@ -17,7 +17,7 @@ class CandidateActivity(TypedDict):
     district: str | None
     nextSessionStartTime: str | None
 
-
+# 上次展示的场次候选
 class CandidateSession(TypedDict):
     position: int
     activityId: str
@@ -27,7 +27,7 @@ class CandidateSession(TypedDict):
     endsAt: str
     remainingCapacity: int | None
 
-
+# 发给浏览器SSE的前端活动卡片
 class ActivityCard(TypedDict):
     activityId: str
     sessionId: str
@@ -37,24 +37,38 @@ class ActivityCard(TypedDict):
     remainingCapacity: int | None
 
 
+class ConfirmationCard(TypedDict):
+    actionId: str
+    actionType: Literal["RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"]
+    sessionId: str
+    activityTitle: str
+    startsAt: str
+    endsAt: str
+    expiresAt: str
+    summary: str
+
+
 Stage = Literal["working", "reading", "preparing"]
 
-
+# 本次Graph运行的临时上下文
 @dataclass(frozen=True)
 class AgentRuntimeContext:
-    # 由接口传入，仅供本次图执行，凭据不会进入图状态和模型输入。
+    # 由接口传入，仅供本次图执行，凭据不会进入图状态和模型输入
     localhub_client: LocalHubClient
     access_token: str = field(repr=False)
+    conversation_id: str
     emit_status: Callable[[Stage, str], None] | None = None
     emit_cards: Callable[[list[ActivityCard]], None] | None = None
+    emit_confirmation_card: Callable[[ConfirmationCard], None] | None = None
 
-
+# 包含需要追踪的信息，所有的节点都能读取和更新这个中心状态
 class AgentState(TypedDict):
-    # 节点只交回新增消息，add_messages 负责按消息 ID 合并。
+    # 节点只交回新增消息，add_messages 负责按消息 ID 合并，新信息增加，旧消息替换
     messages: Annotated[list[AnyMessage], add_messages]
     candidate_activities: list[CandidateActivity]
     candidate_sessions: list[CandidateSession]
     tool_rounds: int
     turn_activity_cards: list[ActivityCard]
+    turn_confirmation_card: ConfirmationCard | None
     final_answer: str
     finish_reason: Literal["completed", "awaiting_confirmation"]

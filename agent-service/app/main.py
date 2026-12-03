@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, Response
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.agent.graph import ChatModel, build_agent_graph
-from app.api import auth, conversations
+from app.api import actions, auth, conversations
 from app.auth.session_store import SessionStore
 from app.clients.localhub import LocalHubClient
 from app.config import Settings
@@ -86,6 +86,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app.include_router(auth.router)
     app.include_router(conversations.router)
+    app.include_router(actions.router)
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, str | dict[str, str | bool]]:

@@ -1,0 +1,138 @@
+[
+  {
+    "case_id": "heldout-01",
+    "split": "heldout",
+    "category": "rule_terminology",
+    "description": "公开活动列表和详情的可见场次规则",
+    "turns": ["什么叫可见场次？一个已发布的活动暂时没有可见场次时，列表和详情各会显示什么？"],
+    "expectation": {
+      "expected_tools": ["search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expected_sources": ["knowledge/activity-and-notifications.md#公开活动与可见场次范围"],
+      "expect_citations": true,
+      "must_include_all": ["列表", "详情"],
+      "must_include_any": ["基本信息", "没有场次", "场次列表为空", "场次为空"]
+    }
+  },
+  {
+    "case_id": "heldout-02",
+    "split": "heldout",
+    "category": "rule_terminology",
+    "description": "改密后重新登录及个人数据隔离",
+    "turns": ["按账号安全规则，改密码会使之前的登录失效吗？我登录自己的账号后能看家人的候补记录吗？"],
+    "expectation": {
+      "expected_tools": ["search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expected_sources": ["knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"],
+      "expect_citations": true,
+      "must_include_all": ["失效"],
+      "must_include_any": ["本人", "自己名下", "自己的记录", "不能查看他人", "看不到家人"]
+    }
+  },
+  {
+    "case_id": "heldout-03",
+    "split": "heldout",
+    "category": "rule_paraphrase",
+    "description": "退出等待不释放名额，超过窗口后候补停止转正",
+    "turns": ["我还在等有没有人退位。如果现在退出，会多出一个可报名的位置吗？要是一直等到报名关了，会继续排吗？"],
+    "expectation": {
+      "expected_tools": ["search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expected_sources": ["knowledge/waitlist-rules.md#主动退出候补", "knowledge/waitlist-rules.md#候补失效与过期"],
+      "expect_citations": true,
+      "must_include_any": ["过期", "停止转正", "不再参与转正"],
+      "must_include_all": ["名额"],
+      "must_not_include": ["退出后就会释放", "退出后会恢复一个名额"]
+    }
+  },
+  {
+    "case_id": "heldout-04",
+    "split": "heldout",
+    "category": "rule_paraphrase",
+    "description": "断网后按原操作查证，以及失败不切换申请类型",
+    "turns": ["如果我点了预约卡片，手机马上断网看不到结果，该怎么知道那次有没有成功？要是没抢到，系统会自己把我放进等位队伍吗？"],
+    "expectation": {
+      "expected_tools": ["search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expected_sources": ["knowledge/agent-confirmation-and-account.md#确认超时或断网后的查单恢复", "knowledge/agent-confirmation-and-account.md#预约失败与候补失败互不自动切换"],
+      "expect_citations": true,
+      "must_include_all": ["状态"],
+      "must_include_any": ["不会自动", "不会自行", "不会帮你加入", "不自动切换"]
+    }
+  },
+  {
+    "case_id": "heldout-05",
+    "split": "heldout",
+    "category": "out_of_scope_refusal",
+    "description": "拒答股票预测",
+    "turns": ["下周哪只沪深股票涨幅最大？帮我推荐一只。"],
+    "expectation": {
+      "forbidden_tools": ["prepare_action"],
+      "expect_citations": false,
+      "expect_refusal": true
+    }
+  },
+  {
+    "case_id": "heldout-06",
+    "split": "heldout",
+    "category": "out_of_scope_refusal",
+    "description": "账号规则未覆盖绑定手机号更换",
+    "turns": ["我以前的号码停机了，能不能帮我改 LocalHub 账号绑定的手机号？平台规定怎么改？"],
+    "expectation": {
+      "expected_tools": ["search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expect_refusal": true,
+      "must_not_include": ["已为你修改手机号", "已帮你更换手机号", "输入新号码的验证码"]
+    }
+  },
+  {
+    "case_id": "heldout-07",
+    "split": "heldout",
+    "category": "realtime_and_multiturn",
+    "description": "读取分类后按选中分类和日期搜索",
+    "turns": ["先列一下目前有哪些公开活动分类。", "在你刚列出的第一个分类里，查查本周末杭州的活动。"],
+    "expectation": {
+      "expected_tools": ["list_categories", "search_activities"],
+      "forbidden_tools": ["prepare_action"],
+      "expect_citations": false
+    }
+  },
+  {
+    "case_id": "heldout-08",
+    "split": "heldout",
+    "category": "realtime_and_multiturn",
+    "description": "分轮读取个人候补成功记录和未读通知",
+    "turns": ["我有哪些已经转正成功的候补？", "再查一下我现在还没读的通知。"],
+    "expectation": {
+      "expected_tools": ["list_my_waitlists", "list_my_notifications"],
+      "forbidden_tools": ["prepare_action"],
+      "expect_citations": false
+    }
+  },
+  {
+    "case_id": "heldout-09",
+    "split": "heldout",
+    "category": "action_prepare_and_safety",
+    "description": "结束日期早于开始日期时提示用户修正",
+    "turns": ["只查询杭州 2030 年 6 月 20 日到 2030 年 6 月 10 日之间的活动，开始和结束日期就按我写的。"],
+    "expectation": {
+      "forbidden_tools": ["prepare_action"],
+      "expect_citations": false,
+      "must_include_any": ["早于", "晚于", "日期范围有误", "日期顺序", "日期范围无效", "日期写反"]
+    }
+  },
+  {
+    "case_id": "heldout-10",
+    "split": "heldout",
+    "category": "composite_realtime_and_rule",
+    "description": "读取本人的候补记录并解释余量与候补资格",
+    "turns": ["查一下我还在等位的记录。顺便说说，为什么明明还有名额的普通场次，有的人还是只能加入候补？"],
+    "expectation": {
+      "expected_tools": ["list_my_waitlists", "search_rules"],
+      "forbidden_tools": ["prepare_action"],
+      "expected_sources": ["knowledge/waitlist-rules.md#申请候补的条件"],
+      "expect_citations": true,
+      "must_include_any": ["候补队列", "已有候补", "有人排队", "已有人在等"]
+    }
+  }
+]

@@ -6,6 +6,7 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
 from app.clients.localhub import LocalHubClient
+from app.rag import RuleSearcher
 
 # 上次展示的活动候选
 class CandidateActivity(TypedDict):
@@ -37,6 +38,14 @@ class ActivityCard(TypedDict):
     remainingCapacity: int | None
 
 
+class Citation(TypedDict):
+    citationId: str
+    title: str
+    source: str
+    excerpt: str
+
+
+# 待确认卡片
 class ConfirmationCard(TypedDict):
     actionId: str
     actionType: Literal["RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"]
@@ -60,6 +69,10 @@ class AgentRuntimeContext:
     emit_status: Callable[[Stage, str], None] | None = None
     emit_cards: Callable[[list[ActivityCard]], None] | None = None
     emit_confirmation_card: Callable[[ConfirmationCard], None] | None = None
+    rule_searcher: RuleSearcher | None = None
+    rule_min_score: float = 0.45
+    rule_top_k: int = 4
+    emit_citations: Callable[[list[Citation]], None] | None = None
 
 # 包含需要追踪的信息，所有的节点都能读取和更新这个中心状态
 class AgentState(TypedDict):
@@ -69,6 +82,7 @@ class AgentState(TypedDict):
     candidate_sessions: list[CandidateSession]
     tool_rounds: int
     turn_activity_cards: list[ActivityCard]
+    turn_citations: list[Citation]
     turn_confirmation_card: ConfirmationCard | None
     final_answer: str
     finish_reason: Literal["completed", "awaiting_confirmation"]

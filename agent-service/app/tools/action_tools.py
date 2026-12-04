@@ -54,8 +54,9 @@ async def execute_action_tool(
     client = runtime.localhub_client
     try:
         if isinstance(params, PrepareActionArguments):
-            # 同一工具调用从检查点重放时，Java 使用相同请求 ID 返回原操作。
+            # 同一工具调用从检查点重放时，Java 使用相同请求 ID 返回原操作
             request_id = str(uuid5(NAMESPACE_URL, f"localhub:prepare:{runtime.conversation_id}:{tool_call_id}"))
+            
             data = await client.prepare_agent_action(
                 runtime.access_token,
                 prepare_request_id=request_id,

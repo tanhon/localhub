@@ -14,6 +14,7 @@ from app.api import actions, auth, conversations
 from app.auth.session_store import SessionStore
 from app.clients.localhub import LocalHubClient
 from app.config import Settings
+from app.rag import AsyncRulesRetriever, RuleSearcher
 from app.storage.conversations import ConversationStore
 
 # TypedDict 强约束，有且仅有这三个键
@@ -49,6 +50,7 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     chat_model: ChatModel | None = None,
+    rule_searcher: RuleSearcher | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -81,7 +83,13 @@ def create_app(
                 AsyncSqliteSaver(checkpoint_database), config, chat_model
             )
             app.state.active_conversations = set()
-            yield
+            default_retriever = AsyncRulesRetriever(config) if rule_searcher is None else None
+            app.state.rule_searcher = default_retriever if rule_searcher is None else rule_searcher
+            try:
+                yield
+            finally:
+                if default_retriever is not None:
+                    await default_retriever.aclose()
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(auth.router)

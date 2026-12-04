@@ -16,7 +16,7 @@ import pytest
 from qdrant_client import QdrantClient, models
 
 from app.config import SERVICE_DIR, Settings
-from app.rag.chunking import DEFAULT_KNOWLEDGE_DIR, load_rule_chunks
+from app.rag.chunking import DEFAULT_KNOWLEDGE_DIR, INTRO_SECTION_ANCHOR, load_rule_chunks
 from app.rag.embeddings import (
     EMBEDDING_DIMENSIONS,
     AsyncDashScopeEmbeddingClient,
@@ -137,6 +137,52 @@ def test_long_sections_keep_context_and_split_at_natural_boundaries(
 
     assert [chunk.text for chunk in chunks] == [f"活动规则 / 场次\n{part}" for part in parts]
     assert [chunk.chunk_index for chunk in chunks] == list(range(len(parts)))
+
+
+def test_intro_between_title_and_first_section_is_chunked(tmp_path: Path) -> None:
+    (tmp_path / "intro-doc.md").write_text(
+        "# 活动规则\n\n以下规则适用于普通场次。\n\n## 资格\n\n登录后可预约。\n",
+        encoding="utf-8",
+    )
+
+    chunks = load_rule_chunks(tmp_path)
+
+    assert len(chunks) == 2
+    intro, section = chunks
+    assert intro.section_anchor == INTRO_SECTION_ANCHOR
+    assert intro.chunk_index == 0
+    assert intro.title == "活动规则 / 导言"
+    assert intro.source == "knowledge/intro-doc.md#活动规则"
+    assert intro.text == "活动规则 / 导言\n以下规则适用于普通场次。"
+    assert intro.point_id == str(uuid5(NAMESPACE_URL, f"localhub:rule:intro-doc:{INTRO_SECTION_ANCHOR}:0"))
+    assert intro.content_hash == sha256(f"{intro.title}\n{intro.source}\n{intro.text}".encode("utf-8")).hexdigest()
+    assert section.section_anchor == "资格"
+
+
+def test_long_intro_splits_with_context_header(tmp_path: Path) -> None:
+    (tmp_path / "intro-long.md").write_text(
+        "# 活动规则\n\n第一段导言。\n\n第二段导言。\n\n## 资格\n\n正文。\n",
+        encoding="utf-8",
+    )
+
+    chunks = load_rule_chunks(tmp_path, max_chunk_chars=8)
+
+    intro_chunks = [chunk for chunk in chunks if chunk.section_anchor == INTRO_SECTION_ANCHOR]
+    assert [chunk.text for chunk in intro_chunks] == [
+        "活动规则 / 导言\n第一段导言。",
+        "活动规则 / 导言\n第二段导言。",
+    ]
+    assert [chunk.chunk_index for chunk in intro_chunks] == [0, 1]
+
+
+def test_intro_anchor_collision_with_reserved_heading_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "intro-collision.md").write_text(
+        f"# 活动规则\n\n这是导言。\n\n## {INTRO_SECTION_ANCHOR}\n\n冲突小节。\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="小节锚点为空或重复"):
+        load_rule_chunks(tmp_path)
 
 
 @pytest.mark.parametrize(

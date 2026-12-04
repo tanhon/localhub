@@ -32,7 +32,8 @@ async def _proxy_action(
         "get": client.get_agent_action,
         "confirm": client.confirm_agent_action,
         "reject": client.reject_agent_action,
-    }[operation]
+    }[operation] # 字典分派，相当于if/elif
+    
     try:
         action = await execute(session.access_token, canonical_id)
     except LocalHubApiError as error:
@@ -44,7 +45,7 @@ async def _proxy_action(
     return action
 
 
-# 捕获编码后含斜杠的非法 ID，统一由 UUID 校验返回 400。
+# 捕获编码后含斜杠的非法 ID，防止出现代理层路径穿越，统一由 UUID 校验返回 400
 @router.get("/{action_id:path}")
 async def get_action(
     request: Request,

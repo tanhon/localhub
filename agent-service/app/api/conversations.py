@@ -14,7 +14,7 @@ from pydantic import BaseModel, StringConstraints
 from starlette.types import Receive, Scope, Send
 
 from app.agent.graph import AgentModelError
-from app.agent.state import ActivityCard, AgentRuntimeContext, ConfirmationCard, Stage
+from app.agent.state import ActivityCard, AgentRuntimeContext, Citation, ConfirmationCard, Stage
 from app.auth.dependencies import (
     AuthenticatedContext,
     require_authenticated_user,
@@ -163,6 +163,9 @@ async def _stream_message(
         def emit_cards(cards: list[ActivityCard]) -> None:
             events.put_nowait(_event("activity_cards", {"items": cards}))
 
+        def emit_citations(citations: list[Citation]) -> None:
+            events.put_nowait(_event("citations", {"items": citations}))
+
         def emit_confirmation_card(card: ConfirmationCard) -> None:
             events.put_nowait(_event("confirmation_card", card))
 
@@ -173,6 +176,10 @@ async def _stream_message(
             emit_status=emit_status,
             emit_cards=emit_cards,
             emit_confirmation_card=emit_confirmation_card,
+            rule_searcher=request.app.state.rule_searcher,
+            rule_min_score=request.app.state.settings.rule_min_score,
+            rule_top_k=request.app.state.settings.rule_top_k,
+            emit_citations=emit_citations,
         )
 
         async def run_graph() -> dict:
@@ -182,10 +189,10 @@ async def _stream_message(
                     return await request.app.state.agent_graph.ainvoke(
                         {"messages": [HumanMessage(content=content)]},
                         {"configurable": {"thread_id": conversation_id, "runtime": runtime}},
-                        durability="sync",  # 开始准备操作前，先保存包含工具调用 ID 的检查点。
+                        durability="sync",  # 开始准备操作前，先保存包含工具调用 ID 的检查点
                     )
             finally:
-                # None 通知 SSE 消费端，图已结束，可以取结果或异常。
+                # None 通知 SSE 消费端，图已结束，可以取结果或异常
                 events.put_nowait(None)
 
         task = asyncio.create_task(run_graph())

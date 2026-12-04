@@ -15,18 +15,19 @@ from langgraph.graph.state import CompiledStateGraph
 from openai import APIStatusError, APITimeoutError, RateLimitError
 
 from app.agent.prompts import SHANGHAI_TIMEZONE, build_system_message
-from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState, ConfirmationCard
+from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState, Citation, ConfirmationCard
 from app.clients.localhub import LocalHubApiError
 from app.config import Settings
 from app.tools.action_tools import ACTION_TOOL_DEFINITIONS, ACTION_TOOLS, execute_action_tool
 from app.tools.read_tools import TOOL_DEFINITIONS as READ_TOOL_DEFINITIONS
 from app.tools.read_tools import execute_read_tool
+from app.tools.rule_tools import RULE_TOOL_DEFINITIONS, RULE_TOOLS, execute_rule_tool
 
 
 MAX_TOOL_ROUNDS = 4
 MODEL_MESSAGE_LIMIT = 12
 TOOL_LIMIT_ANSWER = "本轮查询已达到工具调用轮数上限，请缩小查询条件或指定一个具体活动。"
-TOOL_DEFINITIONS = [*READ_TOOL_DEFINITIONS, *ACTION_TOOL_DEFINITIONS]
+TOOL_DEFINITIONS = [*READ_TOOL_DEFINITIONS, *ACTION_TOOL_DEFINITIONS, *RULE_TOOL_DEFINITIONS]
 
 # 大模型最小接口协议，有 bind_tools 这个方法就算实现了这个接口
 class ChatModel(Protocol):
@@ -49,6 +50,7 @@ def prepare_context(state: AgentState) -> dict:
         "candidate_sessions": state.get("candidate_sessions", []),
         "tool_rounds": 0,
         "turn_activity_cards": [],
+        "turn_citations": [],
         "turn_confirmation_card": None,
         "final_answer": "",
         "finish_reason": "completed",
@@ -154,6 +156,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
     tool_messages = []
     # 多次查看活动详情，转为字典以实现覆盖旧卡片和卡片去重
     turn_cards = {card["sessionId"]: card for card in state["turn_activity_cards"]}
+    turn_citations = {c["citationId"]: c for c in state.get("turn_citations", [])}
     confirmation_card = state.get("turn_confirmation_card")
     for call in [*latest.tool_calls, *latest.invalid_tool_calls]:
         name, args = call["name"], call["args"]
@@ -162,12 +165,16 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                 if runtime.emit_status:
                     if name == "prepare_action":
                         runtime.emit_status("preparing", "正在准备确认卡片")
+                    elif name in RULE_TOOLS:
+                        runtime.emit_status("reading", "正在查阅公开规则")
                     else:
                         runtime.emit_status("reading", "正在查询数据")
                 if name in ACTION_TOOLS:
                     result = await execute_action_tool(
                         name, args, runtime, tool_call_id=call["id"], turn_confirmation_card=confirmation_card
                     )
+                elif name in RULE_TOOLS:
+                    result = await execute_rule_tool(name, args, runtime)
                 else:
                     result = await execute_read_tool(name, args, runtime)
             except LocalHubApiError:
@@ -234,6 +241,16 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
             
             if runtime.emit_cards:
                 runtime.emit_cards(cards)
+        elif name == "search_rules" and data["matched"] and data["hits"]:
+            for hit in data["hits"]:
+                turn_citations[hit["citationId"]] = Citation(
+                    citationId=hit["citationId"],
+                    title=hit["title"],
+                    source=hit["source"],
+                    excerpt=hit["excerpt"],
+                )
+            if runtime.emit_citations:
+                runtime.emit_citations(list(turn_citations.values()))
         elif name == "prepare_action" and data["status"] == "PENDING":
             confirmation_card = ConfirmationCard(
                 actionId=data["actionId"],
@@ -250,6 +267,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
 
     updates["messages"] = tool_messages
     updates["turn_activity_cards"] = list(turn_cards.values())
+    updates["turn_citations"] = list(turn_citations.values())
     updates["turn_confirmation_card"] = confirmation_card
     return updates
 

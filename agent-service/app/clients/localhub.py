@@ -240,6 +240,7 @@ def _action_error_detail(response: httpx.Response, access_token: str | None) -> 
     return message[:200]
 
 
+# 严格校验操作ID的格式，标准UUID36位
 def canonical_action_id(action_id: str) -> str:
     try:
         canonical = str(UUID(action_id))
@@ -406,8 +407,10 @@ class LocalHubClient:
         action_request: bool = False,
     ) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"} if access_token is not None else None
-        # 省略未提供的筛选值，保留 isRead=0 这样的有效参数。
+        
+        # 省略未提供的筛选值，保留 isRead=0 这样的有效参数
         query = {key: value for key, value in (params or {}).items() if value is not None}
+        
         # 拒绝重定向，确保个人查询的 Bearer 只用于固定的 Java API。
         try:
             response = await self._client.request(
@@ -423,7 +426,8 @@ class LocalHubClient:
         status = response.status_code
         if action_request and status in ACTION_BUSINESS_ERRORS:
             raise LocalHubApiError(status, detail=_action_error_detail(response, access_token))
-        # 只使用固定错误文案，上游响应体可能含凭据。
+        
+        # 只使用固定错误文案，上游响应体可能含凭据
         if status in {400, 401, 503, 504} or (status == 404 and allow_not_found):
             raise LocalHubApiError(status)
         raise LocalHubApiError(502)

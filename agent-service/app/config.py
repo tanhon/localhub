@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     dashscope_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     llm_model: str = "qwen-plus"
     embedding_model: str = "text-embedding-v4"
+    rule_min_score: float = Field(default=0.45, ge=0.0, le=1.0, allow_inf_nan=False)
+    rule_top_k: int = Field(default=4, ge=1, le=6)
     allowed_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:8000"])
     request_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     llm_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)

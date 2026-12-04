@@ -396,6 +396,7 @@ def test_read_tools_validate_project_and_never_persist_credentials(settings: Set
         assert set(definitions) == {
             "list_categories", "search_activities", "get_activity_detail", "list_my_reservations",
             "list_my_waitlists", "list_my_notifications", "prepare_action", "get_action_status",
+            "search_rules",
         }
         for name, fields in (
             ("prepare_action", {"action_type", "session_id"}), ("get_action_status", {"action_id"}),

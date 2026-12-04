@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from pydantic_settings import SettingsError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
-# 支持直接执行 python scripts/ingest_rules.py。
+# 支持直接执行本脚本
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.config import Settings
 from app.rag import (
@@ -36,7 +36,7 @@ def _print_dry_run(chunks: list[RuleChunk]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ingest or search LocalHub public rules.")
     parser.add_argument("--knowledge-dir", type=Path, default=DEFAULT_KNOWLEDGE_DIR)
-    mode = parser.add_mutually_exclusive_group()
+    mode = parser.add_mutually_exclusive_group() # 禁止同时传 --dry-run 和 --query
     mode.add_argument("--dry-run", action="store_true", help="Validate the corpus and preview chunks offline.")
     mode.add_argument("--query", help="Search the configured collection without ingesting.")
     parser.add_argument("--top-k", type=int, default=4, metavar="1-20")

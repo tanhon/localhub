@@ -98,7 +98,7 @@ _TOOLS: dict[str, tuple[type[ToolArguments], str]] = {
     "list_my_notifications": (MyNotificationsArguments, "查询当前登录用户的通知和未读总数。"),
 }
 
-# bind_tools 使用这份工具声明，真正执行时仍在服务端重新校验。
+# bind_tools 使用这份工具声明，真正执行时仍在服务端重新校验
 TOOL_DEFINITIONS = [
     {
         "type": "function",

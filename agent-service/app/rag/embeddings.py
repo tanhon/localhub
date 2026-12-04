@@ -12,7 +12,7 @@ EMBEDDING_BATCH_SIZE = 10
 
 
 class EmbeddingError(RuntimeError):
-    """A safe error from the embedding service."""
+    """嵌入服务出现安全错误"""
 
 
 class EmbeddingClient(Protocol):
@@ -21,10 +21,11 @@ class EmbeddingClient(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
+# 拼装 HTTP 请求的工具类
 class _DashScopeEndpoint:
     def __init__(self, settings: Settings) -> None:
         if settings.dashscope_base_url is None or not settings.dashscope_api_key:
-            raise EmbeddingError("Configure DASHSCOPE_BASE_URL and DASHSCOPE_API_KEY first")
+            raise EmbeddingError("请先配置 DASHSCOPE_BASE_URL 和 DASHSCOPE_API_KEY")
         self._url = f"{str(settings.dashscope_base_url).rstrip('/')}/embeddings"
         self._model = settings.embedding_model
         self._api_key = settings.dashscope_api_key
@@ -46,41 +47,46 @@ class _DashScopeEndpoint:
             },
         )
 
-
+# 把长列表按每 10 条切成一批
 def _batches(texts: Sequence[str]) -> Iterator[list[str]]:
     for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
         yield list(texts[start : start + EMBEDDING_BATCH_SIZE])
 
-
+# 响应体检查
 def _read_embeddings(response: httpx.Response, expected_count: int) -> list[list[float]]:
     if not response.is_success:
-        raise EmbeddingError(f"DashScope embedding request failed (HTTP {response.status_code})")
-
+        raise EmbeddingError(f"百炼向量接口请求失败（HTTP {response.status_code}）")
+   
     try:
         data = response.json()["data"]
         if not isinstance(data, list) or len(data) != expected_count:
-            raise ValueError
+            raise ValueError # 校验本批发送条数
 
         vectors = []
         for index, item in enumerate(sorted(data, key=lambda item: item["index"])):
             if type(item["index"]) is not int or item["index"] != index:
-                raise ValueError
+                raise ValueError # 校验下标顺序
+            
             values = item["embedding"]
             if not isinstance(values, list) or len(values) != EMBEDDING_DIMENSIONS:
-                raise ValueError
+                raise ValueError # 校验 1024 维
+            
             if any(type(value) not in (int, float) for value in values):
-                raise ValueError
+                raise ValueError # 校验向量值的类型
+            
             vector = [float(value) for value in values]
             if not all(map(isfinite, vector)):
-                raise ValueError
+                raise ValueError # 校验向量值非 NaN
+            
             vectors.append(vector)
         return vectors
     except (KeyError, TypeError, ValueError, OverflowError):
-        raise EmbeddingError(f"Invalid DashScope embedding response (HTTP {response.status_code})") from None
+        raise EmbeddingError(f"百炼向量接口响应格式无效（HTTP {response.status_code}）") from None
 
 
+# 同步版给 CLI 脚本使用
 class DashScopeEmbeddingClient:
-    """Synchronous embeddings for ingestion and command-line search."""
+    """用于规则导入和命令行检索的同步向量客户端"""
 
     def __init__(
         self,
@@ -90,7 +96,7 @@ class DashScopeEmbeddingClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if client is not None and transport is not None:
-            raise ValueError("Pass either client or transport")
+            raise ValueError("client 和 transport 只能传入其中一个")
         self._endpoint = _DashScopeEndpoint(settings)
         self._owns_client = client is None
         self._client = client if client is not None else httpx.Client(transport=transport)
@@ -111,18 +117,20 @@ class DashScopeEmbeddingClient:
             try:
                 response = self._client.send(self._endpoint.build_request(self._client, batch))
             except httpx.TimeoutException:
-                raise EmbeddingError("DashScope embedding request timed out") from None
+                raise EmbeddingError("百炼向量接口请求超时") from None
             except httpx.RequestError:
-                raise EmbeddingError("DashScope embedding request failed") from None
+                raise EmbeddingError("百炼向量接口请求失败") from None
             vectors.extend(_read_embeddings(response, len(batch)))
         return vectors
 
+    # 包装成单元素列表复用 embed_documents
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
 
 
+# 异步版给 FastAPI 工具使用
 class AsyncDashScopeEmbeddingClient:
-    """Asynchronous embeddings for use by Agent tools."""
+    """供 Agent 工具使用的异步向量客户端"""
 
     def __init__(
         self,
@@ -132,7 +140,7 @@ class AsyncDashScopeEmbeddingClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if client is not None and transport is not None:
-            raise ValueError("Pass either client or transport")
+            raise ValueError("client 和 transport 只能传入其中一个")
         self._endpoint = _DashScopeEndpoint(settings)
         self._owns_client = client is None
         self._client = client if client is not None else httpx.AsyncClient(transport=transport)
@@ -153,9 +161,9 @@ class AsyncDashScopeEmbeddingClient:
             try:
                 response = await self._client.send(self._endpoint.build_request(self._client, batch))
             except httpx.TimeoutException:
-                raise EmbeddingError("DashScope embedding request timed out") from None
+                raise EmbeddingError("百炼向量接口请求超时") from None
             except httpx.RequestError:
-                raise EmbeddingError("DashScope embedding request failed") from None
+                raise EmbeddingError("百炼向量接口请求失败") from None
             vectors.extend(_read_embeddings(response, len(batch)))
         return vectors
 

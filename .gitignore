@@ -1,6 +1,10 @@
 # Maven 编译结果
 target/
 
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
 # IntelliJ IDEA
 .idea/
 *.iml

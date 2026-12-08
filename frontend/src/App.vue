@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { watch } from 'vue'
+import { computed, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
+import AppFooter from './components/AppFooter.vue'
 import AppHeader from './components/AppHeader.vue'
 import { useAuth } from './stores/auth'
 
 const auth = useAuth()
 const route = useRoute()
 const router = useRouter()
+
+const hideFooter = computed(() =>
+  route.path === '/login'
+  || route.path === '/register'
+  || route.path.startsWith('/studio')
+  || route.path.startsWith('/admin'),
+)
 
 watch(() => auth.user, (user) => {
   if (!user && route.meta.requiresAuth) {
@@ -16,18 +24,23 @@ watch(() => auth.user, (user) => {
 </script>
 
 <template>
-  <AppHeader />
-  <main id="main-content" tabindex="-1">
-    <RouterView />
-  </main>
+  <div class="app-shell">
+    <AppHeader />
+    <main id="main-content" class="app-main" tabindex="-1">
+      <RouterView />
+    </main>
+    <AppFooter v-if="!hideFooter" />
+  </div>
 </template>
 
 <style scoped>
-main { scroll-margin-top: var(--space-4); }
-@media (max-width: 959px) {
-  main { scroll-margin-top: calc(var(--shell-header-height) + var(--space-4)); }
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
 }
-@media (max-width: 580px) {
-  main { scroll-margin-top: calc(2 * var(--shell-header-height) + var(--space-4)); }
+.app-main {
+  flex: 1 0 auto;
+  scroll-margin-top: calc(var(--shell-header-height) + var(--space-4));
 }
 </style>

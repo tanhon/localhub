@@ -17,12 +17,19 @@ let bootstrapRequest: Promise<void> | undefined
 let logoutRequest: Promise<void> | undefined
 let endingSession = false
 
+const AGENT_ACTION_REFS_KEY = 'localhub_agent_action_refs_v1'
+
 function clearSession() {
   sessionVersion += 1
   sessionUserId = null
   state.accessToken = null
   state.user = null
   state.unreadCount = 0
+  try {
+    window.sessionStorage.removeItem(AGENT_ACTION_REFS_KEY)
+  } catch {
+    // Ignore storage unavailability in non-browser or restricted environments.
+  }
 }
 
 function isUnauthorized(error: unknown): boolean {

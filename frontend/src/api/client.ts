@@ -5,6 +5,7 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly code: number = status,
+    readonly data?: unknown,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -52,7 +53,7 @@ export function waitForRefresh(): Promise<boolean> | undefined {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST'
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   signal?: AbortSignal
   auth?: boolean
@@ -95,7 +96,7 @@ async function send<T>(path: string, options: RequestOptions, token: string | nu
     : response.status
   const serverMessage = typeof envelope?.message === 'string' ? envelope.message.trim() : ''
   const fallback = fallbackMessages[code] ?? '服务暂时不可用，请稍后重试。'
-  throw new ApiError(serverMessage || fallback, response.status, code)
+  throw new ApiError(serverMessage || fallback, response.status, code, envelope?.data)
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {

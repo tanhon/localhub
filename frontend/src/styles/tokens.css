@@ -1,84 +1,101 @@
 /* ==========================================================================
- * LocalHub Shared Design Tokens (Single Source of Truth)
+ * LocalHub Shared Design Tokens (Single Source of Truth) — v2
  * Referenced by:
  *   - frontend/               (Vue 3 + TypeScript + Vite main site)
  *   - agent-service/static/   (Native HTML/CSS/JS AI assistant BFF UI)
- * Standard: Eventbrite-inspired consumer visual language + Dembrandt 6-stage
- *           UX rules + WCAG 2.2 AA (EN 301 549) verified contrast ratios.
+ * Baseline: measured Eventbrite /d/japan/events/ + /d/japan/all-events/
+ *           (2026-12-06, 1440px) + Dembrandt UX rules + WCAG 2.2 AA.
  * ========================================================================== */
 
 :root {
-  /* ---- Brand & Primary Action (accent mark separated from readable text) ---- */
+  /* ---- Brand & Primary Action ---- */
   --color-brand-mark: #F05537;      /* 3.47:1 on white — logo & large marks only */
-  --color-brand-text: #C23A09;      /* 5.38:1 on white, 5.04:1 on #F8F7FA */
-  --color-brand-subtle: #FFF1EC;    /* opaque warm tint; pair with ink-900 or brand-text */
+  --color-brand-text: #C23A09;      /* 5.38:1 on white — small brand text */
+  --color-brand-subtle: #FDF0EC;    /* opaque peach tint (AI banner, selected) */
+  --color-brand-border: #F6D6CC;
   --color-cta-bg: #D1410C;          /* 4.70:1 with #FFFFFF text */
-  --color-cta-hover: #B33508;       /* 6.12:1 with #FFFFFF text */
-  --color-cta-active: #942B06;      /* 8.05:1 with #FFFFFF text */
+  --color-cta-hover: #B33508;       /* 6.12:1 */
+  --color-cta-active: #942B06;      /* 8.05:1 */
   --color-cta-text: #FFFFFF;
 
-  /* ---- Brand-Tinted Plum/Indigo Neutrals (no pure #000000 on #FFFFFF) ---- */
-  --color-ink-900: #1E0A3C;         /* 18.04:1 on white — headings & primary copy */
-  --color-ink-700: #39364F;         /* 11.57:1 on white — body & form labels */
-  --color-ink-500: #5B5870;         /* 6.83:1 on white — secondary text (use weight >= 500) */
-  --color-ink-terminal: #66627A;    /* 5.29:1 on #F4F3F8 — cancelled/expired terminal */
-  --color-ink-inverse: #FFFFFF;     /* 18.04:1 on #1E0A3C */
+  /* ---- Plum Neutrals (Eventbrite ink scale) ---- */
+  --color-ink-900: #1E0A3C;         /* 18.04:1 — page headings */
+  --color-ink-800: #3A3247;         /* 12.15:1 — card titles, strong body */
+  --color-ink-700: #39364F;         /* 11.57:1 — body & labels */
+  --color-ink-500: #585163;         /* 7.58:1 — secondary text */
+  --color-ink-terminal: #66627A;    /* 5.29:1 on #F4F3F8 */
+  --color-ink-inverse: #FFFFFF;
 
-  /* ---- Interactive Link & Focus ---- */
-  --color-link: #2E4EDB;            /* 6.50:1 on white, 6.09:1 on #F8F7FA */
-  --color-link-hover: #203AB8;      /* 8.90:1 on white */
-  --color-focus: #2E4EDB;           /* 6.50:1 on white (>= 3:1 WCAG 2.2 focus) */
+  /* ---- Link, Focus, Accent Blue ---- */
+  --color-link: #3659E3;            /* 5.68:1 on white */
+  --color-link-hover: #2A45B8;      /* 7.9:1 on white */
+  --color-focus: #3659E3;
+  --color-accent-blue: #3659E3;     /* hero location pill (white text 5.68:1) */
+  --color-accent-blue-hover: #2A45B8;
 
-  /* ---- Opaque Surfaces (never tint with rgba transparency) ---- */
+  /* ---- Opaque Surfaces ---- */
   --color-surface-page: #FFFFFF;
   --color-surface-card: #FFFFFF;
   --color-surface-subtle: #F8F7FA;
-  --color-surface-muted: #F1EFF6;
+  --color-surface-muted: #EEEDF2;
   --color-surface-terminal: #F4F3F8;
-  --color-surface-dark: #1E0A3C;
+  --color-surface-warm: #FAF7F2;    /* app/promo band above footer */
+  --color-surface-dark: #1E0A3C;    /* footer & cover placeholder */
+  --color-surface-map: #EDECF1;
   --color-surface-scrim: rgba(30, 10, 60, 0.52); /* modal backdrop only */
 
   /* ---- Borders ---- */
-  --color-border-subtle: #E6E4EE;   /* card hairlines & section dividers */
-  --color-border-default: #D5D2E0;  /* secondary buttons & chips */
-  --color-border-strong: #8C889E;   /* 3.43:1 on white — form input outlines */
+  --color-border-subtle: #EEEDF2;
+  --color-border-default: #DBDAE3;
+  --color-border-strong: #8C889E;   /* 3.43:1 — input outlines, radio rings */
 
-  /* ---- Semantic Status Palette (4 semantics + neutral + terminal) ---- */
-  --color-success-text: #157347;    /* 5.57:1 on success-bg */
+  /* ---- Semantic Status ---- */
+  --color-success-text: #157347;
   --color-success-bg: #ECFDF3;
   --color-success-border: #A6E3C3;
-
-  --color-warning-text: #9A5504;    /* 5.36:1 on warning-bg */
+  --color-warning-text: #9A5504;
   --color-warning-bg: #FFF7E6;
   --color-warning-border: #F5CF86;
-
-  --color-danger-text: #C51F2E;     /* 5.17:1 on danger-bg */
+  --color-danger-text: #C51F2E;
   --color-danger-bg: #FDEEEF;
   --color-danger-border: #F4B4BA;
-
-  --color-info-text: #1D4ED8;       /* 6.08:1 on info-bg */
+  --color-info-text: #1D4ED8;
   --color-info-bg: #EFF4FF;
   --color-info-border: #B9CEFF;
+  --color-neutral-text: #585163;
+  --color-neutral-bg: #EEEDF2;
+  --color-neutral-border: #DBDAE3;
 
-  --color-neutral-text: #5B5870;    /* 5.99:1 on neutral-bg */
-  --color-neutral-bg: #F1EFF6;
-  --color-neutral-border: #D5D2E0;
+  /* ---- Card urgency pills (Eventbrite "Almost full" / "Just added") ---- */
+  --color-pill-peach-bg: #FCE9E4;   /* ink-800 text 10.6:1 */
+  --color-pill-mint-bg: #DDF4EA;    /* ink-800 text 10.9:1 */
 
-  /* ---- Typography (16px base, 14px readability floor, 12px badge-only) ---- */
-  --font-sans: "Plus Jakarta Sans", "Inter", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+  /* ---- Typography (Multi-role: Brand / Display Serif / UI Sans / Mono) ---- */
+  --font-brand: "Bricolage Grotesque Variable", "Plus Jakarta Sans Variable",
+    "Noto Sans SC Variable", system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "Noto Serif SC Variable",
+    "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans Variable", "Noto Sans SC Variable",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code",
+    "Consolas", ui-monospace, monospace;
 
-  --text-badge: 0.75rem;            /* 12px — badge/eyebrow ONLY, weight >= 600 */
-  --text-sm: 0.875rem;              /* 14px — secondary UI floor */
-  --text-base: 1rem;                /* 16px — default body */
-  --text-md: 1.125rem;              /* 18px — card title / lead */
-  --text-lg: 1.25rem;               /* 20px — section subheading */
-  --text-xl: 1.5rem;                /* 24px — section heading */
-  --text-2xl: 1.875rem;             /* 30px — page heading */
-  --text-3xl: 2.25rem;              /* 36px — hero display */
+  --tracking-brand: -0.035em;
+  --tracking-display: -0.015em;
+  --tracking-eyebrow: 0.06em;
+  --tracking-badge: 0.03em;
 
-  --leading-tight: 1.25;
+  --text-badge: 0.75rem;            /* 12px — pills only, weight >= 600 */
+  --text-sm: 0.875rem;              /* 14px — meta lines floor */
+  --text-base: 1rem;                /* 16px — body */
+  --text-md: 1.125rem;              /* 18px — card title */
+  --text-lg: 1.25rem;               /* 20px */
+  --text-xl: 1.5rem;                /* 24px — sidebar heading */
+  --text-2xl: 2rem;                 /* 32px — section heading */
+  --text-3xl: 2.5rem;               /* 40px — page heading */
+  --text-display: 3.25rem;          /* 52px — hero headline */
+
+  --leading-tight: 1.2;
   --leading-snug: 1.35;
   --leading-normal: 1.55;
   --leading-relaxed: 1.65;
@@ -87,45 +104,49 @@
   --weight-medium: 500;
   --weight-semibold: 600;
   --weight-bold: 700;
+  --weight-heavy: 800;
 
-  /* ---- Spacing Scale (4px rhythm) ---- */
-  --space-1: 0.25rem;   /* 4px */
-  --space-2: 0.5rem;    /* 8px */
-  --space-3: 0.75rem;   /* 12px */
-  --space-4: 1rem;      /* 16px */
-  --space-5: 1.25rem;   /* 20px */
-  --space-6: 1.5rem;    /* 24px */
-  --space-8: 2rem;      /* 32px */
-  --space-10: 2.5rem;   /* 40px */
-  --space-12: 3rem;     /* 48px */
+  /* ---- Spacing (4px rhythm) ---- */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
 
-  /* ---- Consistent Radii (one radius per component role) ---- */
+  /* ---- Radii ---- */
   --radius-btn: 8px;
   --radius-input: 8px;
   --radius-well: 8px;
-  --radius-card: 12px;
+  --radius-media: 6px;              /* card cover images */
+  --radius-card: 16px;              /* hover card, hero, ticket panel */
   --radius-modal: 16px;
   --radius-pill: 9999px;
 
-  /* ---- Diffuse Elevation Scale (pair with 1px subtle border on white) ---- */
+  /* ---- Elevation (measured Eventbrite card hover) ---- */
   --shadow-none: none;
-  --shadow-xs: 0 1px 2px rgba(30, 10, 60, 0.05);
-  --shadow-sm: 0 2px 6px rgba(30, 10, 60, 0.07), 0 1px 2px rgba(30, 10, 60, 0.04);
-  --shadow-md: 0 6px 16px rgba(30, 10, 60, 0.10), 0 2px 4px rgba(30, 10, 60, 0.05);
+  --shadow-xs: 0 1px 2px rgba(30, 10, 60, 0.06);
+  --shadow-sm: 0 2px 8px rgba(30, 10, 60, 0.06), 0 1px 2px rgba(30, 10, 60, 0.04);
+  --shadow-md: 0 2px 8px rgba(30, 10, 60, 0.06), 0 4px 12px rgba(30, 10, 60, 0.08);
   --shadow-lg: 0 14px 28px rgba(30, 10, 60, 0.14), 0 4px 10px rgba(30, 10, 60, 0.06);
 
-  /* ---- Layout & Shell Dimensions ---- */
+  /* ---- Layout ---- */
   --shell-header-height: 64px;
-  --container-max-width: 1440px;
-  --sidebar-filter-width: 256px;
-  --map-panel-width: 360px;
+  --container-max-width: 1296px;    /* landing sections */
+  --container-wide: 1440px;         /* results page */
+  --sidebar-filter-width: 248px;
+  --map-panel-width: 320px;
   --touch-target-min: 44px;
 
-  /* ---- State Opacity (strictly state, never color tinting) ---- */
+  /* ---- State Opacity ---- */
   --opacity-disabled: 0.48;
   --opacity-loading: 0.72;
 
-  /* ---- Z-Index Layers ---- */
+  /* ---- Z-Index ---- */
   --z-base: 1;
   --z-sticky: 20;
   --z-header: 40;
@@ -140,7 +161,7 @@
 }
 
 /* Shared Accessible Focus & Reduced Motion Base */
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }

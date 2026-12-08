@@ -1,7 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { getActivity } from '../api/activities'
+import { getActivity, listActivities } from '../api/activities'
 import { ApiError } from '../api/client'
 import { createReservation, createWaitlist } from '../api/member'
 import type { PublicActivityDetailResponse, PublicActivitySessionResponse } from '../types/api'
@@ -15,7 +15,7 @@ const auth = vi.hoisted(() => ({
 }))
 
 vi.mock('../stores/auth', () => ({ useAuth: () => auth }))
-vi.mock('../api/activities', () => ({ getActivity: vi.fn() }))
+vi.mock('../api/activities', () => ({ getActivity: vi.fn(), listActivities: vi.fn() }))
 vi.mock('../api/member', () => ({ createReservation: vi.fn(), createWaitlist: vi.fn() }))
 enableAutoUnmount(afterEach)
 
@@ -59,7 +59,9 @@ async function showDetail(overrides: Partial<PublicActivitySessionResponse> = {}
     history: createMemoryHistory(),
     routes: [
       { path: '/', component: blank },
+      { path: '/events', component: blank },
       { path: '/activities/:id', component: ActivityDetailView },
+      { path: '/help', component: blank },
       { path: '/login', component: blank },
       { path: '/me', component: blank },
     ],
@@ -73,6 +75,13 @@ async function showDetail(overrides: Partial<PublicActivitySessionResponse> = {}
 beforeEach(() => {
   vi.resetAllMocks()
   auth.user = {}
+  vi.mocked(listActivities).mockResolvedValue({
+    records: [],
+    total: 0,
+    totalPages: 0,
+    pageNum: 1,
+    pageSize: 5,
+  })
 })
 
 describe('ActivityDetailView', () => {

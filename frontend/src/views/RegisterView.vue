@@ -6,6 +6,14 @@ import AuthFormCard from '../components/AuthFormCard.vue'
 import { useAuth } from '../stores/auth'
 import { safeRedirect } from '../utils/redirect'
 
+const MIN_PASSWORD_LENGTH = 8
+const MAX_PASSWORD_LENGTH = 72
+const ALLOWED_PASSWORD_RE = /^[A-Za-z0-9!@#$%^&*._-]+$/
+
+function hasRequiredCharacterTypes(value: string) {
+  return /[A-Z]/.test(value) && /[a-z]/.test(value) && /\d/.test(value)
+}
+
 const route = useRoute()
 const router = useRouter()
 const auth = useAuth()
@@ -15,14 +23,77 @@ const emailField = ref<HTMLInputElement>()
 const email = ref('')
 const password = ref('')
 const confirmPassword = ref('')
+const passwordTouched = ref(false)
+const confirmTouched = ref(false)
 const errors = reactive({ email: '', password: '', confirmPassword: '' })
 const serverError = ref('')
 const submitting = ref(false)
 
 function passwordError(value: string) {
   if (!value.trim()) return '请输入密码。'
-  if (value.length < 15 || value.length > 72) return '密码须为 15 至 72 个字符。'
-  return /^[A-Za-z0-9!@#$%^&*._-]+$/.test(value) ? '' : '密码含有不支持的字符。'
+  if (!ALLOWED_PASSWORD_RE.test(value)) return '包含非法字符，仅支持字母、数字及 !@#$%^&*._-'
+  if (value.length < MIN_PASSWORD_LENGTH) return `密码至少 ${MIN_PASSWORD_LENGTH} 个字符`
+  if (value.length > MAX_PASSWORD_LENGTH) return `密码不能超过 ${MAX_PASSWORD_LENGTH} 个字符`
+  if (!hasRequiredCharacterTypes(value)) return '密码需包含大小写字母和数字'
+  return ''
+}
+
+const livePasswordFeedback = computed<{ tone: 'muted' | 'danger' | 'success'; text: string } | null>(() => {
+  if (errors.password) return { tone: 'danger', text: errors.password }
+  const val = password.value
+  if (!val) return null
+  if (!ALLOWED_PASSWORD_RE.test(val)) {
+    return { tone: 'danger', text: '包含非法字符，仅支持字母、数字及 !@#$%^&*._-' }
+  }
+  if (val.length < MIN_PASSWORD_LENGTH) {
+    return {
+      tone: passwordTouched.value ? 'danger' : 'muted',
+      text: `密码至少 ${MIN_PASSWORD_LENGTH} 个字符`,
+    }
+  }
+  if (val.length > MAX_PASSWORD_LENGTH) {
+    return { tone: 'danger', text: `密码不能超过 ${MAX_PASSWORD_LENGTH} 个字符` }
+  }
+  if (!hasRequiredCharacterTypes(val)) {
+    return {
+      tone: passwordTouched.value ? 'danger' : 'muted',
+      text: '密码需包含大小写字母和数字',
+    }
+  }
+  return { tone: 'success', text: '密码格式符合要求' }
+})
+
+const liveConfirmFeedback = computed<{ tone: 'danger' | 'success'; text: string } | null>(() => {
+  if (errors.confirmPassword) return { tone: 'danger', text: errors.confirmPassword }
+  if (!confirmPassword.value) return null
+  if (confirmPassword.value !== password.value) {
+    return { tone: 'danger', text: '两次输入的密码不一致' }
+  }
+  if (!passwordError(password.value)) {
+    return { tone: 'success', text: '两次密码输入一致' }
+  }
+  return null
+})
+
+function onPasswordInput() {
+  errors.password = ''
+  if (confirmTouched.value) errors.confirmPassword = ''
+}
+
+function onPasswordBlur() {
+  if (password.value) {
+    passwordTouched.value = true
+    errors.password = passwordError(password.value)
+  }
+}
+
+function onConfirmBlur() {
+  if (confirmPassword.value) {
+    confirmTouched.value = true
+    if (confirmPassword.value !== password.value) {
+      errors.confirmPassword = '两次输入的密码不一致。'
+    }
+  }
 }
 
 async function submit() {
@@ -78,6 +149,7 @@ async function submit() {
           name="email"
           type="email"
           autocomplete="email"
+          placeholder="name@example.com"
           maxlength="255"
           required
           :aria-invalid="Boolean(errors.email)"
@@ -95,15 +167,25 @@ async function submit() {
           name="password"
           type="password"
           autocomplete="new-password"
+          placeholder="请输入密码"
           required
           :aria-invalid="Boolean(errors.password)"
-          :aria-describedby="errors.password ? 'register-password-error register-password-hint' : 'register-password-hint'"
-          @input="errors.password = ''; errors.confirmPassword = ''"
+          :aria-describedby="livePasswordFeedback ? 'register-password-feedback' : undefined"
+          @input="onPasswordInput"
+          @blur="onPasswordBlur"
         />
-        <p id="register-password-hint" class="field-hint">
-          使用 15 至 72 个英文字母、数字或以下符号 <span class="password-symbols">! @ # $ % ^ &amp; * . _ -</span>
+        <p
+          v-if="livePasswordFeedback"
+          id="register-password-feedback"
+          :class="[
+            'password-feedback',
+            `password-feedback--${livePasswordFeedback.tone}`,
+            livePasswordFeedback.tone === 'danger' ? 'field-error' : '',
+          ]"
+          aria-live="polite"
+        >
+          {{ livePasswordFeedback.text }}
         </p>
-        <p v-if="errors.password" id="register-password-error" class="field-error">{{ errors.password }}</p>
       </div>
 
       <div class="field">
@@ -114,13 +196,24 @@ async function submit() {
           name="confirmPassword"
           type="password"
           autocomplete="new-password"
+          placeholder="请再次输入密码"
           required
           :aria-invalid="Boolean(errors.confirmPassword)"
-          :aria-describedby="errors.confirmPassword ? 'register-confirm-password-error' : undefined"
+          :aria-describedby="liveConfirmFeedback ? 'register-confirm-feedback' : undefined"
           @input="errors.confirmPassword = ''"
+          @blur="onConfirmBlur"
         />
-        <p v-if="errors.confirmPassword" id="register-confirm-password-error" class="field-error">
-          {{ errors.confirmPassword }}
+        <p
+          v-if="liveConfirmFeedback"
+          id="register-confirm-feedback"
+          :class="[
+            'password-feedback',
+            `password-feedback--${liveConfirmFeedback.tone}`,
+            liveConfirmFeedback.tone === 'danger' ? 'field-error' : '',
+          ]"
+          aria-live="polite"
+        >
+          {{ liveConfirmFeedback.text }}
         </p>
       </div>
 
@@ -139,7 +232,13 @@ async function submit() {
 </template>
 
 <style scoped>
-.password-symbols {
-  white-space: nowrap;
+.password-feedback {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
 }
+.password-feedback--muted { color: var(--color-ink-500); }
+.password-feedback--danger { color: var(--color-danger-text); }
+.password-feedback--success { color: var(--color-success-text); }
 </style>

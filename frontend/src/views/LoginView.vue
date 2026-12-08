@@ -53,6 +53,12 @@ async function submit() {
       <p v-if="route.query.registered === '1'" class="notice notice--success" role="status">
         注册成功，请用新账号登录。
       </p>
+      <p v-else-if="route.query.loggedOut === '1'" class="notice notice--success" role="status">
+        你已安全退出，重新登录后可继续使用 LocalHub 与 AI 助手。
+      </p>
+      <p v-else-if="redirect === '/assistant-entry'" class="notice notice--info" role="status">
+        请先登录你的 LocalHub 账号，再使用 AI 活动助手。
+      </p>
       <p v-if="serverError" id="login-error" class="notice notice--danger" role="alert">{{ serverError }}</p>
 
       <div class="field">

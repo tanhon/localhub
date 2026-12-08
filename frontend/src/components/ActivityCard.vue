@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { RouterLink } from 'vue-router'
 import type { PublicActivityListItemResponse } from '../types/api'
 import { formatDateTime } from '../utils/format'
 import ActivityCover from './ActivityCover.vue'
@@ -11,180 +12,182 @@ const location = computed(() => {
   const { venueName, city, district } = props.activity
   return [venueName, [city, district].filter(Boolean).join(' ')].filter(Boolean).join(' · ')
 })
+
+const startingSoon = computed(() => {
+  if (!props.activity.nextSessionStartTime) return false
+  const diff = new Date(props.activity.nextSessionStartTime).getTime() - Date.now()
+  return diff > 0 && diff <= 72 * 60 * 60 * 1000
+})
 </script>
 
 <template>
-  <article class="activity-card">
-    <div class="activity-card__media">
-      <ActivityCover :cover-url="activity.coverUrl ?? undefined" :category-name="activity.categoryName" />
-      <div class="activity-card__tools">
-        <button class="btn btn--ghost" type="button" disabled aria-disabled="true" aria-label="收藏活动，暂未开放" title="暂未开放">
-          <IconGlyph name="heart" />
+  <article class="eb-card">
+    <div class="eb-card__media">
+      <ActivityCover
+        :cover-url="activity.coverUrl ?? undefined"
+        :category-name="activity.categoryName"
+        :title="activity.title"
+        ratio="2/1"
+      />
+      <div class="eb-card__actions">
+        <button
+          class="eb-icon-circle"
+          type="button"
+          disabled
+          aria-disabled="true"
+          aria-label="分享活动，暂未开放"
+          title="分享功能暂未开放"
+        >
+          <IconGlyph name="share" :size="16" />
         </button>
-        <button class="btn btn--ghost" type="button" disabled aria-disabled="true" aria-label="分享活动，暂未开放" title="暂未开放">
-          <IconGlyph name="share" />
+        <button
+          class="eb-icon-circle"
+          type="button"
+          disabled
+          aria-disabled="true"
+          aria-label="收藏活动，暂未开放"
+          title="收藏功能暂未开放"
+        >
+          <IconGlyph name="heart" :size="16" />
         </button>
       </div>
     </div>
-    <div class="activity-card__body">
-      <div class="activity-card__category">
-        <span class="badge badge--neutral">{{ activity.categoryName }}</span>
+
+    <div class="eb-card__body">
+      <div class="eb-card__pill-row">
+        <span v-if="activity.hasHotSession" class="badge badge--hot">热门</span>
+        <span v-else-if="startingSoon" class="badge badge--peach">即将开始</span>
+        <span v-else class="badge badge--mint">{{ activity.categoryName }}</span>
       </div>
-      <h3 class="activity-card__title">{{ activity.title }}</h3>
-      <p class="activity-card__time">
-        <IconGlyph name="calendar" />
-        <span>{{ activity.nextSessionStartTime ? formatDateTime(activity.nextSessionStartTime) : '待公布场次' }}</span>
+      <h3 class="eb-card__title">
+        <RouterLink class="eb-card__link" :to="'/activities/' + activity.id">
+          {{ activity.title }}
+        </RouterLink>
+      </h3>
+      <p class="eb-card__time">
+        {{ activity.nextSessionStartTime ? formatDateTime(activity.nextSessionStartTime) : '待公布场次' }}
       </p>
-      <p class="activity-card__location" :title="activity.address">
-        <IconGlyph name="pin" />
-        <span>{{ location }}</span>
-      </p>
-      <footer class="activity-card__footer">
-        <span>名额预约制</span>
-        <RouterLink :to="'/activities/' + activity.id" :aria-label="'查看场次 · ' + activity.title">查看场次 →</RouterLink>
-      </footer>
+      <p class="eb-card__venue" :title="activity.address">{{ location }}</p>
+      <p class="eb-card__meta">在线预约</p>
     </div>
   </article>
 </template>
 
 <style scoped>
-.activity-card {
+.eb-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   min-width: 0;
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--radius-card);
+  border-radius: 12px;
   background: var(--color-surface-card);
-  transition: box-shadow var(--duration-normal) var(--ease-standard);
 }
-
-.activity-card:hover {
-  box-shadow: var(--shadow-md);
-}
-
-.activity-card__media {
+.eb-card__media {
   position: relative;
-  aspect-ratio: 16 / 9;
   overflow: hidden;
-  border-radius: calc(var(--radius-card) - 1px) calc(var(--radius-card) - 1px) 0 0;
+  border-radius: var(--radius-media);
   background: var(--color-surface-dark);
 }
-
-.activity-card__media > :first-child {
-  height: 100%;
+.eb-card:hover :deep(.activity-cover img) {
+  transform: scale(1.03);
 }
-
-.activity-card__tools {
+.eb-card__actions {
   position: absolute;
-  inset: var(--space-2) var(--space-2) auto auto;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
   display: flex;
-  gap: var(--space-1);
+  gap: 6px;
 }
-
-.activity-card__tools .btn {
-  width: var(--touch-target-min);
-  min-height: var(--touch-target-min);
+.eb-icon-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
   padding: 0;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-pill);
   background: var(--color-surface-page);
-  color: var(--color-ink-900);
+  color: var(--color-ink-800);
+  box-shadow: var(--shadow-sm);
+  transition: opacity var(--duration-fast);
+}
+@media (hover: hover) {
+  .eb-card__actions {
+    opacity: 0;
+    transition: opacity var(--duration-fast);
+  }
+  .eb-card:hover .eb-card__actions,
+  .eb-card:focus-within .eb-card__actions {
+    opacity: 1;
+  }
 }
 
-.activity-card__body {
+.eb-card__body {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 4px;
   min-width: 0;
-  padding: var(--space-4);
+  padding: 12px 4px 6px;
 }
-
-.activity-card__category {
-  min-height: 1.5rem;
+.eb-card__pill-row {
+  min-height: 22px;
+  margin-bottom: 2px;
 }
-
-.activity-card__category .badge {
-  display: inline-block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: top;
-  white-space: nowrap;
-  color: var(--color-ink-700);
-}
-
-.activity-card__title {
-  display: -webkit-box;
-  min-height: calc(1.35em * 2);
-  max-height: calc(1.35em * 2);
+.eb-card__title {
   margin: 0;
-  overflow: hidden;
-  color: var(--color-ink-900);
+  font-family: var(--font-sans);
   font-size: var(--text-md);
-  font-weight: var(--weight-bold);
-  line-height: 1.35;
-  overflow-wrap: anywhere;
+  font-weight: var(--weight-semibold);
+  line-height: 1.38;
+  color: var(--color-ink-800);
+  display: -webkit-box;
+  height: calc(1.38em * 2);
+  overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
-
-.activity-card__time,
-.activity-card__location {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  margin: 0;
-  font-size: var(--text-sm);
-}
-
-.activity-card__time {
-  color: var(--color-brand-text);
-  font-weight: var(--weight-semibold);
-}
-
-.activity-card__location {
-  color: var(--color-ink-500);
-  font-weight: var(--weight-medium);
-}
-
-.activity-card__time svg,
-.activity-card__location svg {
-  flex: none;
-  width: 1rem;
-  height: 1rem;
-}
-
-.activity-card__time span,
-.activity-card__location span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.activity-card__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-height: var(--touch-target-min);
-  margin-top: auto;
-  border-top: 1px solid var(--color-border-subtle);
-  color: var(--color-ink-500);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
-
-.activity-card__footer a {
-  display: inline-flex;
-  align-items: center;
-  min-height: var(--touch-target-min);
-  color: var(--color-link);
-  font-weight: var(--weight-bold);
+.eb-card__link {
+  color: inherit;
   text-decoration: none;
 }
-
-.activity-card__footer a:hover {
+.eb-card__link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+.eb-card:hover .eb-card__link {
   text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.eb-card__time {
+  color: var(--color-ink-800);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.eb-card__venue {
+  color: var(--color-ink-500);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-regular);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.eb-card__meta {
+  margin-top: auto;
+  padding-top: 2px;
+  color: var(--color-ink-800);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
 }
 </style>

@@ -29,12 +29,15 @@ export interface LoginResponse {
   displayName: string
 }
 
+export type SystemRole = 'USER' | 'ORGANIZER' | 'ADMIN'
+export type AppUserStatus = 'ENABLED' | 'DISABLED'
+
 export interface CurrentUserResponse {
   id: number
   email: string
   displayName: string
   avatarUrl: string | null
-  systemRole: 'USER' | 'ADMIN'
+  systemRole: SystemRole
 }
 
 export interface ActivityCategoryResponse {
@@ -54,6 +57,8 @@ export interface VenueResponse {
   contactPhone: string | null
 }
 
+export type ActivitySort = 'HOT_FIRST' | 'TIME'
+
 export interface ActivityQuery {
   keyword?: string
   categoryId?: number
@@ -63,6 +68,8 @@ export interface ActivityQuery {
   endDate?: string
   pageNum?: number
   pageSize?: number
+  hotOnly?: boolean
+  sort?: ActivitySort
 }
 
 export interface PublicActivityListItemResponse {
@@ -78,6 +85,7 @@ export interface PublicActivityListItemResponse {
   district: string
   address: string
   nextSessionStartTime: string | null
+  hasHotSession?: boolean
 }
 
 export interface PublicActivitySessionResponse {
@@ -89,6 +97,8 @@ export interface PublicActivitySessionResponse {
   locationDetail: string | null
   capacity: number
   remainingCapacity: number
+  hotMode?: boolean
+  hotPaused?: boolean
 }
 
 export interface PublicActivityDetailResponse {
@@ -128,6 +138,7 @@ export interface ReservationListItemResponse extends ReservationResponse {
   venueName: string
   startTime: string
   endTime: string
+  hotMode?: boolean
 }
 
 export interface WaitlistResponse {
@@ -147,6 +158,28 @@ export interface WaitlistListItemResponse extends WaitlistResponse {
   endTime: string
   failureReason: string | null
   statusHint: string | null
+  hotMode?: boolean
+}
+
+export type HotCommandKind =
+  | 'RESERVE'
+  | 'JOIN_WAITLIST'
+  | 'LEAVE_WAITLIST'
+  | 'CANCEL_RESERVATION'
+
+export type HotCommandStatus = 'ACCEPTED' | 'UNKNOWN' | 'SUCCEEDED' | 'FAILED'
+
+export interface HotCommandRequest {
+  requestId: string
+  type: HotCommandKind
+  targetId?: number | null
+}
+
+export interface HotCommandResponse {
+  requestId: string
+  status: HotCommandStatus
+  businessId: number | null
+  reason: string | null
 }
 
 export interface NotificationListItemResponse {
@@ -160,4 +193,95 @@ export interface NotificationListItemResponse {
   readAt: string | null
   createdAt: string
   occurredAt: string
+}
+
+export type ActivityStatus = 'DRAFT' | 'PUBLISHED' | 'CANCELLED'
+export type ActivitySessionStatus = 'SCHEDULED' | 'CANCELLING' | 'CANCELLED'
+
+export interface AdminActivityQuery {
+  keyword?: string
+  status?: ActivityStatus
+  categoryId?: number
+  venueId?: number
+  creatorId?: number
+  pageNum?: number
+  pageSize?: number
+}
+
+export interface AdminActivityListItemResponse {
+  id: number
+  categoryId: number
+  categoryName: string
+  venueId: number
+  venueName: string
+  creatorId: number
+  title: string
+  summary: string | null
+  coverUrl: string | null
+  status: ActivityStatus
+  publishedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AdminActivityResponse {
+  id: number
+  categoryId: number
+  venueId: number
+  creatorId: number
+  title: string
+  summary: string | null
+  description: string | null
+  coverUrl: string | null
+  status: ActivityStatus
+  publishedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateActivityRequest {
+  categoryId: number
+  venueId: number
+  title: string
+  summary: string
+  description: string
+  coverUrl: string | null
+}
+
+export interface UpdateActivityRequest {
+  categoryId?: number
+  venueId?: number
+  title?: string
+  summary?: string
+  description?: string
+  coverUrl?: string | null
+  reason?: string | null
+}
+
+export interface AdminActivitySessionResponse {
+  id: number
+  activityId: number
+  startTime: string
+  endTime: string
+  bookingStartTime: string
+  bookingEndTime: string
+  locationDetail: string | null
+  capacity: number
+  remainingCapacity: number
+  status: ActivitySessionStatus
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateActivitySessionRequest {
+  startTime: string
+  endTime: string
+  bookingStartTime: string
+  bookingEndTime: string
+  locationDetail: string | null
+  capacity: number
+}
+
+export interface UpdateActivitySessionRequest extends CreateActivitySessionRequest {
+  reason?: string | null
 }

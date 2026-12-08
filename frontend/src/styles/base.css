@@ -7,10 +7,26 @@ body {
   color: var(--color-ink-700);
   background: var(--color-surface-page);
   font: var(--weight-regular) var(--text-base)/var(--leading-normal) var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
 }
 
 h1, h2, h3, p { margin: 0; }
-h1, h2, h3 { color: var(--color-ink-900); line-height: var(--leading-snug); }
+h1, h2 {
+  color: var(--color-ink-900);
+  font-family: var(--font-display);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-display);
+}
+h3 {
+  color: var(--color-ink-900);
+  font-family: var(--font-sans);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-snug);
+}
+.tnum { font-variant-numeric: tabular-nums; }
 img, svg { vertical-align: middle; }
 img { max-width: 100%; }
 a { color: var(--color-link); text-underline-offset: 0.18em; }
@@ -33,15 +49,21 @@ fieldset { min-width: 0; }
 .container {
   width: min(100%, var(--container-max-width));
   margin-inline: auto;
-  padding-inline: clamp(1rem, 2.5vw, 2rem);
+  padding-inline: clamp(1rem, 2.5vw, 1.5rem);
+}
+
+.container--wide {
+  width: min(100%, var(--container-wide));
+  margin-inline: auto;
+  padding-inline: clamp(1rem, 2vw, 1.5rem);
 }
 
 .btn {
   --btn-bg: var(--color-surface-page);
   --btn-hover: var(--color-surface-muted);
-  --btn-active: var(--color-border-subtle);
+  --btn-active: var(--color-border-default);
   --btn-text: var(--color-ink-900);
-  --btn-border: var(--color-border-strong);
+  --btn-border: var(--color-border-default);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -58,6 +80,7 @@ fieldset { min-width: 0; }
   text-align: center;
   text-decoration: none;
   transition: background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
     transform var(--duration-fast) var(--ease-standard);
 }
 
@@ -76,9 +99,21 @@ fieldset { min-width: 0; }
   --btn-text: var(--color-cta-text);
   --btn-border: transparent;
 }
+.btn--secondary {
+  --btn-border: var(--color-border-strong);
+}
 .btn--ghost {
   --btn-bg: transparent;
   --btn-border: transparent;
+}
+.btn--pill {
+  border-radius: var(--radius-pill);
+}
+.btn--sm {
+  min-height: 2.25rem;
+  padding: 0 0.85rem;
+  font-size: 0.8125rem;
+  white-space: nowrap;
 }
 .btn--danger {
   --btn-bg: var(--color-danger-bg);
@@ -102,10 +137,13 @@ fieldset { min-width: 0; }
   align-items: center;
   gap: var(--space-1);
   width: fit-content;
-  padding: var(--space-1) var(--space-2);
+  padding: 0.2rem 0.55rem;
   border-radius: var(--radius-pill);
   font-size: var(--text-badge);
   font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-badge);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
 }
 .notice { padding: var(--space-4); border-radius: var(--radius-card); overflow-wrap: anywhere; }
 .badge--success, .notice--success { --tone-text: var(--color-success-text); --tone-bg: var(--color-success-bg); }
@@ -113,20 +151,27 @@ fieldset { min-width: 0; }
 .badge--danger, .notice--danger { --tone-text: var(--color-danger-text); --tone-bg: var(--color-danger-bg); }
 .badge--info, .notice--info { --tone-text: var(--color-info-text); --tone-bg: var(--color-info-bg); }
 .badge--terminal, .notice--terminal { --tone-text: var(--color-ink-terminal); --tone-bg: var(--color-surface-terminal); }
+.badge--peach { --tone-text: var(--color-ink-800); --tone-bg: var(--color-pill-peach-bg); }
+.badge--mint { --tone-text: var(--color-ink-800); --tone-bg: var(--color-pill-mint-bg); }
+.badge--hot {
+  --tone-text: var(--color-brand-text);
+  --tone-bg: var(--color-brand-subtle);
+  border: 1px solid var(--color-brand-border);
+}
 
 .field { display: grid; gap: var(--space-2); }
-.field :where(label) { font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.field :where(label) { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--color-ink-800); }
 .field :where(input, select, textarea) { width: 100%; min-width: 0; }
 
 .skeleton {
   min-height: var(--space-3);
   border-radius: var(--radius-well);
   background: var(--color-surface-muted);
-  animation: skeleton-pulse 1.5s ease-in-out infinite alternate;
+  animation: skeleton-pulse 1.4s ease-in-out infinite alternate;
 }
 
 @keyframes skeleton-pulse {
-  to { opacity: 0.6; }
+  to { opacity: 0.55; }
 }
 
 .modal-backdrop {
@@ -145,6 +190,7 @@ fieldset { min-width: 0; }
   padding: var(--space-6);
   border-radius: var(--radius-modal);
   background: var(--color-surface-card);
+  box-shadow: var(--shadow-lg);
 }
 
 .sr-only {

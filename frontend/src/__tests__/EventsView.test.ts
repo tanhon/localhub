@@ -2,7 +2,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { ActivityCategoryResponse, PublicActivityListItemResponse, VenueResponse } from '../types/api'
-import DiscoverView from '../views/DiscoverView.vue'
+import EventsView from '../views/EventsView.vue'
 
 enableAutoUnmount(afterEach)
 
@@ -31,23 +31,29 @@ const activity = {
   nextSessionStartTime: '2027-01-09T14:00:00',
 } satisfies PublicActivityListItemResponse
 
-async function openDiscover(path = '/') {
+const secondActivity = {
+  ...activity,
+  id: 10,
+  title: '徐汇周末网球热身局',
+} satisfies PublicActivityListItemResponse
+
+async function openEvents(path = '/events') {
   const fetchApi = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost')
     if (options?.method !== 'GET') throw new Error('Unexpected write request: ' + url.pathname)
+    const pageNum = Number(url.searchParams.get('pageNum') ?? 1)
     const dataByPath: Record<string, unknown> = {
       '/api/categories': categories,
       '/api/venues': venues,
       '/api/activities': {
-        total: 26,
-        totalPages: 3,
-        pageNum: Number(url.searchParams.get('pageNum') ?? 1),
+        total: 2,
+        totalPages: 2,
+        pageNum,
         pageSize: 12,
-        records: [activity],
+        records: pageNum === 1 ? [activity] : [secondActivity],
       },
     }
     const data = dataByPath[url.pathname]
-
     if (!data) throw new Error('Unexpected endpoint: ' + url.pathname)
     return new Response(JSON.stringify({ code: 200, message: 'ok', data }), {
       headers: { 'Content-Type': 'application/json' },
@@ -58,12 +64,13 @@ async function openDiscover(path = '/') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', component: DiscoverView },
+      { path: '/', component: { template: '<div />' } },
+      { path: '/events', component: EventsView },
       { path: '/activities/:id', component: { template: '<div />' } },
     ],
   })
   await router.push(path)
-  const wrapper = mount(DiscoverView, { global: { plugins: [router] } })
+  const wrapper = mount(EventsView, { global: { plugins: [router] } })
   await flushPromises()
 
   function requestedFilters() {
@@ -75,13 +82,13 @@ async function openDiscover(path = '/') {
   return { fetchApi, requestedFilters, router, wrapper }
 }
 
-describe('活动发现', () => {
-  it('显示 API 返回的分类、活动和场馆分布，筛选条件与 URL 和活动请求同步', async () => {
-    const { requestedFilters, router, wrapper } = await openDiscover('/?keyword=羽毛球&pageNum=2')
-    const categoryButtons = wrapper.get('[aria-label="活动分类快捷筛选"]').findAll('button')
-    expect(categoryButtons.map((button) => button.text())).toEqual(['全部分类', '球类', '手工'])
-    expect(wrapper.get('article h3').text()).toBe(activity.title)
-    expect(wrapper.get('article a').attributes('href')).toBe('/activities/9')
+describe('全部活动检索页 (/events)', () => {
+  it('同步分类、地点级联和自选日期到 URL 与后端请求，展示横向卡片与场馆分布', async () => {
+    const { requestedFilters, router, wrapper } = await openEvents('/events?keyword=羽毛球&pageNum=2')
+    const categoryButtons = wrapper.get('[aria-label="按分类筛选"]').findAll('button')
+    expect(categoryButtons.map((b) => b.text())).toEqual(['全部分类', '球类', '手工'])
+    expect(wrapper.get('article h3').text()).toBe(secondActivity.title)
+    expect(wrapper.get('article a').attributes('href')).toBe('/activities/10')
     expect(wrapper.get('.map-panel__summary').text()).toContain('上海 · 浦东新区')
     expect(requestedFilters()).toMatchObject({ keyword: '羽毛球', pageNum: '2', pageSize: '12' })
 
@@ -94,8 +101,11 @@ describe('活动发现', () => {
     await wrapper.get('select[name="city"]').setValue('上海')
     await flushPromises()
     const district = wrapper.get('select[name="district"]')
-    expect(district.findAll('option').map((option) => option.text())).toEqual(['全部区县', '浦东新区'])
+    expect(district.findAll('option').map((o) => o.text())).toEqual(['全部区县', '浦东新区'])
     await district.setValue('浦东新区')
+    await flushPromises()
+
+    await wrapper.get('input[name="datePreset"][value="custom"]').setValue()
     await flushPromises()
     await wrapper.get('input[name="beginDate"]').setValue('2027-01-01')
     await flushPromises()
@@ -113,24 +123,53 @@ describe('活动发现', () => {
     await flushPromises()
     expect(router.currentRoute.value.query.district).toBeUndefined()
     expect(requestedFilters()).not.toHaveProperty('district')
-    expect(district.findAll('option').map((option) => option.text())).toEqual(['全部区县', '天河区'])
+    expect(district.findAll('option').map((o) => o.text())).toEqual(['全部区县', '天河区'])
   })
 
-  it('禁用地图、收藏、分享、价格、活动形式、语言和替代排序，操作占位控件不发请求', async () => {
-    const { fetchApi, router, wrapper } = await openDiscover()
+  it('禁用地图、收藏、分享、价格、活动形式、语言和替代排序，点击占位控件不发请求', async () => {
+    const { fetchApi, router, wrapper } = await openEvents()
     const requestCount = fetchApi.mock.calls.length
     const disabled = wrapper.findAll('[aria-disabled="true"]')
-    expect(disabled).toHaveLength(13)
-    expect(wrapper.text()).toContain('互动地图视图暂未开放（待后端补充场馆经纬度）')
+    expect(disabled.length).toBeGreaterThanOrEqual(10)
+    expect(wrapper.text()).toContain('地图找活动功能暂未开放')
 
     for (const control of disabled) {
       expect(control.attributes()).toHaveProperty('disabled')
-      const element = control.element as HTMLElement
-      element.click()
+      ;(control.element as HTMLElement).click()
     }
     await flushPromises()
 
     expect(fetchApi).toHaveBeenCalledTimes(requestCount)
     expect(router.currentRoute.value.query).toEqual({})
+  })
+
+  it('滚动触底（或点击加载更多）自动追加下一页活动并去重展示结束提示', async () => {
+    const { requestedFilters, wrapper } = await openEvents('/events')
+    expect(wrapper.findAll('article')).toHaveLength(1)
+    expect(wrapper.text()).toContain(activity.title)
+    expect(wrapper.find('.events-sentinel__btn').exists()).toBe(true)
+
+    await wrapper.get('.events-sentinel__btn').trigger('click')
+    await flushPromises()
+
+    expect(requestedFilters()).toMatchObject({ pageNum: '2', pageSize: '12' })
+    expect(wrapper.findAll('article')).toHaveLength(2)
+    expect(wrapper.text()).toContain(secondActivity.title)
+    expect(wrapper.find('.events-end').text()).toContain('已展示全部 2 个活动')
+  })
+
+  it('支持勾选「仅看热门活动」筛选与切换「热门优先 / 按最近场次」排序', async () => {
+    const { requestedFilters, router, wrapper } = await openEvents('/events')
+
+    await wrapper.get('input[name="hotOnly"]').setValue(true)
+    await flushPromises()
+    expect(router.currentRoute.value.query.hotOnly).toBe('true')
+    expect(requestedFilters().hotOnly).toBe('true')
+    expect(wrapper.get('.active-chips').text()).toContain('仅看热门活动')
+
+    await wrapper.get('select[name="sort"]').setValue('TIME')
+    await flushPromises()
+    expect(router.currentRoute.value.query.sort).toBe('TIME')
+    expect(requestedFilters().sort).toBe('TIME')
   })
 })

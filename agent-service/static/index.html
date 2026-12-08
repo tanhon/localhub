@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LocalHub AI 助手 · 发现同城活动与智能预约</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath d='M14 2a9.5 9.5 0 0 0-9.5 9.5C4.5 18.4 14 26 14 26s9.5-7.6 9.5-14.5A9.5 9.5 0 0 0 14 2Z' fill='%23F05537'/%3E%3Ccircle cx='14' cy='11.2' r='3.4' fill='%23FFFFFF'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="./static/tokens.css" />
+  <link rel="stylesheet" href="./static/styles.css" />
+</head>
+<body>
+  <a class="lh-skip-link" href="#main-content" id="skip-link">跳至主内容</a>
+
+  <header class="lh-header">
+    <div class="lh-header__inner">
+      <div class="lh-header__left">
+        <button
+          id="sidebar-toggle-btn"
+          class="lh-icon-btn lh-mobile-drawer-btn"
+          type="button"
+          aria-controls="sidebar-panel"
+          aria-expanded="false"
+          aria-label="打开对话列表"
+          hidden
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+
+        <a class="lh-brand" href="http://127.0.0.1:5173/" data-main-path="/" aria-label="返回 LocalHub 主站首页">
+          <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true" focusable="false">
+            <path d="M14 2a9.5 9.5 0 0 0-9.5 9.5C4.5 18.4 14 26 14 26s9.5-7.6 9.5-14.5A9.5 9.5 0 0 0 14 2Z" fill="currentColor" />
+            <circle cx="14" cy="11.2" r="3.4" fill="#FFFFFF" />
+          </svg>
+          <span>localhub</span>
+        </a>
+
+        <span class="lh-brand-pill" aria-label="AI 助手">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M9 3l1.8 5.2L16 10l-5.2 1.8L9 17l-1.8-5.2L2 10l5.2-1.8L9 3Zm10 9 1 2.5 2.5 1-2.5 1L19 19l-1-2.5-2.5-1 2.5-1 1-2.5Z" />
+          </svg>
+          <span>AI 助手</span>
+        </span>
+      </div>
+
+      <nav class="lh-nav" aria-label="主导航">
+        <a class="lh-nav__link" href="http://127.0.0.1:5173/events" data-main-path="/events">探索活动</a>
+        <a class="lh-nav__link" href="http://127.0.0.1:5173/me" data-main-path="/me">我的预约</a>
+        <button
+          id="trace-toggle-btn"
+          class="lh-trace-toggle"
+          type="button"
+          aria-pressed="false"
+          title="仅管理员可见：展开每轮请求的耗时、Token 与工具调用追踪"
+          hidden
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+          </svg>
+          <span>执行追踪</span>
+        </button>
+
+        <details id="account-menu" class="lh-account" hidden>
+          <summary class="lh-account__trigger">
+            <span id="account-avatar" class="lh-avatar" aria-hidden="true">U</span>
+            <span id="account-name" class="lh-account__name"></span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="lh-account__menu">
+            <div class="lh-account__group">
+              <a class="lh-account__item" href="http://127.0.0.1:5173/events" data-main-path="/events">探索全部活动</a>
+              <a class="lh-account__item" href="http://127.0.0.1:5173/me" data-main-path="/me">我的预约</a>
+              <a class="lh-account__item" href="http://127.0.0.1:5173/me?tab=waitlists" data-main-path="/me?tab=waitlists">我的候补</a>
+              <a class="lh-account__item" href="http://127.0.0.1:5173/me?tab=notifications" data-main-path="/me?tab=notifications">站内通知</a>
+            </div>
+            <div class="lh-account__group">
+              <button id="logout-btn" class="lh-account__logout" type="button">退出登录</button>
+            </div>
+          </div>
+        </details>
+      </nav>
+    </div>
+
+    <div id="logout-alert" class="lh-header__alert" role="alert" hidden>
+      <div class="lh-header__alert-inner">
+        <span id="logout-alert-text">退出登录未完成，请重试。</span>
+        <button id="logout-retry-btn" class="lh-btn lh-btn--secondary lh-btn--sm" type="button">重试退出</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <section id="view-loading" class="lh-boot" aria-live="polite" aria-busy="true">
+      <div class="lh-boot__card">
+        <div id="boot-spinner" class="lh-spinner" aria-hidden="true"></div>
+        <p id="boot-text" class="lh-boot__text">正在连接 LocalHub AI 助手…</p>
+        <div id="boot-actions" class="lh-boot__actions" hidden>
+          <a id="boot-retry-link" class="lh-btn lh-btn--primary lh-btn--sm" href="/assistant-entry">重试进入</a>
+          <a id="boot-home-link" class="lh-btn lh-btn--secondary lh-btn--sm" href="/" data-main-path="/">返回首页</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-login" class="lh-auth-split" aria-labelledby="auth-title" hidden>
+      <div class="lh-auth-split__form-col">
+        <div class="lh-auth-card">
+          <div class="lh-auth-card__eyebrow">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9 3l1.8 5.2L16 10l-5.2 1.8L9 17l-1.8-5.2L2 10l5.2-1.8L9 3Z" />
+            </svg>
+            <span>LocalHub AI 助手</span>
+          </div>
+          <h1 id="auth-title">登录，用对话找活动与预约</h1>
+          <p class="lh-auth-card__lead">按时间、城市或兴趣自然对话找场次、查规则，预约或候补前先由你亲自确认。</p>
+
+          <div id="login-notice" class="lh-form-notice" role="status" hidden></div>
+          <div id="login-error" class="lh-form-alert" role="alert" hidden></div>
+
+          <form id="login-form" class="lh-form" novalidate>
+            <div class="lh-field">
+              <label for="login-email">邮箱</label>
+              <input
+                id="login-email"
+                name="email"
+                type="email"
+                autocomplete="email"
+                placeholder="name@example.com"
+                required
+              />
+            </div>
+
+            <div class="lh-field">
+              <label for="login-password">密码</label>
+              <div class="lh-password-wrap">
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                  placeholder="请输入密码"
+                  required
+                />
+                <button
+                  id="toggle-password-btn"
+                  class="lh-password-toggle"
+                  type="button"
+                  aria-label="显示密码"
+                  aria-pressed="false"
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <button id="login-submit-btn" class="lh-btn lh-btn--primary lh-btn--block" type="submit">
+              登录并进入助手
+            </button>
+          </form>
+
+          <div class="lh-auth-footer">
+            <span>还没有 LocalHub 账号？</span>
+            <a href="http://127.0.0.1:5173/register" data-main-path="/register">前往主站注册</a>
+          </div>
+          <p class="lh-auth-privacy">
+            使用同源安全会话校验，密码与登录凭据不会存入浏览器本地存储；任何下单或候补均需人工二次确认。
+          </p>
+        </div>
+      </div>
+
+      <aside class="lh-auth-split__media-col" aria-label="LocalHub AI 助手能力预览">
+        <img src="./static/assets/auth-side.jpg" alt="" />
+        <div class="lh-auth-split__scrim" aria-hidden="true"></div>
+        <div class="lh-auth-preview">
+          <p class="lh-auth-preview__eyebrow">LocalHub · 智能活动向导</p>
+          <p class="lh-auth-preview__quote">把周末留给真实的人与热爱</p>
+          <ul class="lh-auth-preview__list">
+            <li class="lh-auth-preview__item">
+              <span class="lh-auth-preview__dot" aria-hidden="true">01</span>
+              <div>
+                <strong>找活动场次</strong>
+                <span>按兴趣、城市或时间筛选真实场次，实时查看剩余名额并直达详情</span>
+              </div>
+            </li>
+            <li class="lh-auth-preview__item">
+              <span class="lh-auth-preview__dot" aria-hidden="true">02</span>
+              <div>
+                <strong>核对规则引用</strong>
+                <span>预约、候补与取消规则附带可展开原文来源，拒绝凭空编造</span>
+              </div>
+            </li>
+            <li class="lh-auth-preview__item">
+              <span class="lh-auth-preview__dot" aria-hidden="true">03</span>
+              <div>
+                <strong>人工确认后下单</strong>
+                <span>先生成限时确认卡，核对时间场馆后由你亲自点击确认或取消</span>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </aside>
+    </section>
+
+    <section id="view-workspace" class="lh-workspace" aria-label="AI 助手工作台" hidden>
+      <div id="sidebar-scrim" class="lh-sidebar-scrim" hidden></div>
+
+      <aside id="sidebar-panel" class="lh-sidebar" aria-label="历史对话">
+        <div class="lh-sidebar__top">
+          <button id="new-chat-btn" class="lh-new-chat-btn" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            <span>新建对话</span>
+          </button>
+          <button id="sidebar-close-btn" class="lh-icon-btn lh-sidebar__close" type="button" aria-label="关闭对话列表">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="lh-sidebar__heading">最近对话</div>
+        <div id="conversation-list" class="lh-conv-list" role="list"></div>
+        <p id="conversation-list-empty" class="lh-sidebar__empty" hidden>暂无历史对话，发送消息即可开始。</p>
+      </aside>
+
+      <div class="lh-chat-pane">
+        <div id="toast-region" class="lh-toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+        <nav id="turn-minimap" class="lh-turn-minimap" aria-label="本会话对话跳转" hidden></nav>
+        <div id="chat-scroll" class="lh-chat-scroll">
+          <div class="lh-chat-inner">
+            <div id="welcome-view" class="lh-welcome" hidden></div>
+            <div id="message-list" class="lh-message-list"></div>
+            <div id="hydrated-actions" class="lh-hydrated-actions"></div>
+          </div>
+        </div>
+
+        <div class="lh-composer-dock">
+          <div class="lh-composer-inner">
+            <div id="selected-session-bar" class="lh-selected-bar" hidden>
+              <div class="lh-selected-bar__info">
+                <span class="lh-selected-bar__tag">已选场次</span>
+                <span id="selected-session-text" class="lh-selected-bar__text"></span>
+              </div>
+              <button id="clear-session-btn" class="lh-selected-bar__cancel" type="button">取消选择</button>
+            </div>
+
+            <div id="composer-error" class="lh-composer-alert" role="alert" hidden>
+              <span id="composer-error-text"></span>
+              <button id="composer-error-close" class="lh-composer-alert__close" type="button" aria-label="关闭提示">关闭</button>
+            </div>
+
+            <form id="composer-form" class="lh-composer-box">
+              <label class="sr-only" for="composer-input">向 LocalHub AI 助手提问</label>
+              <textarea
+                id="composer-input"
+                class="lh-composer-input"
+                rows="1"
+                placeholder="问我近期活动、余位规则，或让我准备预约…"
+              ></textarea>
+              <div class="lh-composer-toolbar">
+                <div class="lh-composer-hints">
+                  <span class="lh-composer-shortcut">Enter 发送 · Shift+Enter 换行</span>
+                  <button id="clear-draft-btn" class="lh-text-btn" type="button" hidden>清空</button>
+                </div>
+                <div class="lh-composer-actions">
+                  <button id="stop-btn" class="lh-btn lh-btn--stop" type="button" hidden>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                    </svg>
+                    <span>停止生成</span>
+                  </button>
+                  <button id="send-btn" class="lh-btn lh-btn--primary lh-btn--send" type="submit" aria-label="发送消息">
+                    <span>发送</span>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                      <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div
+    id="conv-context-menu"
+    class="lh-conv-menu"
+    role="menu"
+    aria-label="对话操作"
+    hidden
+  >
+    <button
+      id="conv-menu-delete-btn"
+      class="lh-conv-menu__item lh-conv-menu__item--danger"
+      type="button"
+      role="menuitem"
+    >
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6h12ZM10 11v6M14 11v6" />
+      </svg>
+      <span id="conv-menu-delete-label">删除对话</span>
+    </button>
+    <p id="conv-menu-hint" class="lh-conv-menu__hint" hidden></p>
+  </div>
+
+  <div
+    id="delete-conv-modal"
+    class="lh-modal-backdrop"
+    role="presentation"
+    hidden
+  >
+    <div
+      class="lh-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-modal-title"
+      aria-describedby="delete-modal-desc"
+    >
+      <div class="lh-modal__head">
+        <span class="lh-modal__icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6h12ZM10 11v6M14 11v6" />
+          </svg>
+        </span>
+        <h2 id="delete-modal-title" class="lh-modal__title">删除这条对话？</h2>
+      </div>
+      <p id="delete-modal-desc" class="lh-modal__desc"></p>
+      <div id="delete-modal-pending-note" class="lh-modal__note" hidden>
+        该对话包含待确认的操作卡。删除对话仅清理聊天记录，不会执行预约或取消操作，未确认的卡片会自动过期；已完成的预约或候补记录不受影响。
+      </div>
+      <div id="delete-modal-error" class="lh-modal__error" role="alert" hidden></div>
+      <div class="lh-modal__actions">
+        <button id="delete-modal-cancel-btn" class="lh-btn lh-btn--ghost" type="button">取消</button>
+        <button id="delete-modal-confirm-btn" class="lh-btn lh-btn--danger" type="button">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./static/app.js"></script>
+</body>
+</html>

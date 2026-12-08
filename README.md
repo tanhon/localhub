@@ -125,6 +125,14 @@ localhub:
 
 ### 4. 启动应用
 
+`local` 配置启用下表全部功能。普通候补消息使用已有的 RabbitMQ（`5672`），热点预约使用独立的三节点 Stream（`5552–5554`），两者都使用 `localhub` 账号。首次准备 Stream 时，在 `scripts/local-stream/.env` 设置 `LOCALHUB_RABBITMQ_PASSWORD`（与私有配置相同）和 `LOCALHUB_STREAM_COOKIE`（自选随机长字符串，三个节点共用）。该文件由 Git 忽略。启动 Docker 后在项目根目录执行：
+
+```powershell
+docker compose --env-file scripts/local-stream/.env -f scripts/local-stream/compose.yml up -d --wait
+```
+
+本地样例为活动 `1808` / 场次 `6179`（直接预约）和活动 `2324` / 场次 `8243`（满额候补）。预约窗口以 MySQL 为准，截止后可通过管理接口更换热点名单。
+
 ```powershell
 mvn spring-boot:run "-Dspring-boot.run.arguments=--spring.profiles.active=local --server.address=127.0.0.1"
 ```

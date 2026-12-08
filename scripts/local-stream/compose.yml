@@ -1,0 +1,59 @@
+name: localhub-stream
+
+x-node: &node
+  image: rabbitmq:4.4.0-management
+  restart: unless-stopped
+  environment: &environment
+    RABBITMQ_DEFAULT_USER: localhub
+    RABBITMQ_DEFAULT_PASS: ${LOCALHUB_RABBITMQ_PASSWORD:?Set the local RabbitMQ password}
+    RABBITMQ_ERLANG_COOKIE: ${LOCALHUB_STREAM_COOKIE:?Set the shared cluster cookie}
+    RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+    interval: 10s
+    timeout: 8s
+    retries: 12
+
+services:
+  rabbit1:
+    <<: *node
+    hostname: local-stream-1
+    environment:
+      <<: *environment
+      STREAM_PORT: "5552"
+    ports: ["127.0.0.1:5552:5552"]
+    volumes:
+      - data1:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+  rabbit2:
+    <<: *node
+    hostname: local-stream-2
+    depends_on:
+      rabbit1: {condition: service_healthy}
+    environment:
+      <<: *environment
+      STREAM_PORT: "5553"
+    ports: ["127.0.0.1:5553:5552"]
+    volumes:
+      - data2:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+  rabbit3:
+    <<: *node
+    hostname: local-stream-3
+    depends_on:
+      rabbit2: {condition: service_healthy}
+    environment:
+      <<: *environment
+      STREAM_PORT: "5554"
+    ports: ["127.0.0.1:5554:5552"]
+    volumes:
+      - data3:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+
+volumes:
+  data1:
+  data2:
+  data3:

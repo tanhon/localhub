@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from app.clients.localhub import LocalHubApiError, canonical_action_id
 from app.tools.read_tools import JAVA_LONG_MAX, ToolArguments, _argument_error, _tool_error
@@ -11,8 +11,25 @@ if TYPE_CHECKING:
 
 
 class PrepareActionArguments(ToolArguments):
-    action_type: Literal["RESERVE", "JOIN_WAITLIST"] = Field(description="普通预约 RESERVE 或申请候补 JOIN_WAITLIST")
+    action_type: Literal["RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"] = Field(
+        description="普通预约 RESERVE、申请候补 JOIN_WAITLIST、取消预约 CANCEL_RESERVATION 或取消候补 CANCEL_WAITLIST"
+    )
     session_id: int = Field(gt=0, le=JAVA_LONG_MAX, description="已定位的场次 ID，填写正整数")
+    target_id: int | None = Field(
+        default=None,
+        gt=0,
+        le=JAVA_LONG_MAX,
+        description="取消预约时填写预约单 ID，取消候补时填写候补记录 ID；普通预约或申请候补时不要填写",
+    )
+
+    @model_validator(mode="after")
+    def validate_target_id_by_type(self) -> "PrepareActionArguments":
+        is_cancel = self.action_type in ("CANCEL_RESERVATION", "CANCEL_WAITLIST")
+        if is_cancel and self.target_id is None:
+            raise ValueError("取消操作必须提供目标记录 ID")
+        if not is_cancel and self.target_id is not None:
+            raise ValueError("预约或候补操作不需要目标记录 ID")
+        return self
 
 
 class ActionStatusArguments(ToolArguments):
@@ -20,7 +37,7 @@ class ActionStatusArguments(ToolArguments):
 
 
 ACTION_TOOLS = {
-    "prepare_action": (PrepareActionArguments, "为普通预约或申请候补准备确认卡片。"),
+    "prepare_action": (PrepareActionArguments, "为普通预约、申请候补、取消预约或取消候补准备确认卡片。"),
     "get_action_status": (ActionStatusArguments, "按操作 ID 查询当前登录用户的操作状态。"),
 }
 
@@ -62,6 +79,7 @@ async def execute_action_tool(
                 prepare_request_id=request_id,
                 action_type=params.action_type,
                 session_id=params.session_id,
+                target_id=params.target_id,
             )
         else:
             action_id = canonical_action_id(params.action_id)

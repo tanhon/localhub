@@ -5,6 +5,7 @@ from typing import Annotated, Literal, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from app.agent.trace import TraceCollector
 from app.clients.localhub import LocalHubClient
 from app.rag import RuleSearcher
 
@@ -37,7 +38,7 @@ class ActivityCard(TypedDict):
     endsAt: str
     remainingCapacity: int | None
 
-
+# 对规则文档的引用结构
 class Citation(TypedDict):
     citationId: str
     title: str
@@ -73,6 +74,7 @@ class AgentRuntimeContext:
     rule_min_score: float = 0.45
     rule_top_k: int = 4
     emit_citations: Callable[[list[Citation]], None] | None = None
+    trace_collector: TraceCollector | None = None
 
 # 包含需要追踪的信息，所有的节点都能读取和更新这个中心状态
 class AgentState(TypedDict):
@@ -81,6 +83,10 @@ class AgentState(TypedDict):
     candidate_activities: list[CandidateActivity]
     candidate_sessions: list[CandidateSession]
     tool_rounds: int
+    tool_arg_error_counts: dict[str, int]
+    tool_retry_exhausted: bool
+    degraded_reason: str | None
+    turn_has_tool_success: bool
     turn_activity_cards: list[ActivityCard]
     turn_citations: list[Citation]
     turn_confirmation_card: ConfirmationCard | None

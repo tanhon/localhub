@@ -71,7 +71,9 @@ class JavaNotificationPage(JavaPage[JavaRecord]):
     unreadCount: int
 
 
-type PrepareActionType = Literal["RESERVE", "JOIN_WAITLIST"]
+type PrepareActionType = Literal[
+    "RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"
+]
 type AgentActionType = Literal[
     "RESERVE", "JOIN_WAITLIST", "CANCEL_RESERVATION", "CANCEL_WAITLIST"
 ]
@@ -357,14 +359,18 @@ class LocalHubClient:
         prepare_request_id: str,
         action_type: PrepareActionType,
         session_id: int,
+        target_id: int | None = None,
     ) -> AgentActionSnapshot:
+        payload: dict[str, str | int] = {
+            "prepareRequestId": prepare_request_id,
+            "actionType": action_type,
+            "sessionId": session_id,
+        }
+        if target_id is not None:
+            payload["targetId"] = target_id
         return await self._action_request(
             "POST", "/api/agent-actions", access_token,
-            payload={
-                "prepareRequestId": prepare_request_id,
-                "actionType": action_type,
-                "sessionId": session_id,
-            },
+            payload=payload,
         )
 
     async def get_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:

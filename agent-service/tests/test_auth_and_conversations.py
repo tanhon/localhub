@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -382,11 +383,12 @@ def test_conversations_order_owner_and_restart(
         second = client.post(CONVERSATIONS, headers=headers)
         assert first.status_code == second.status_code == 201
         older, newer = first.json(), second.json()
-        assert set(older) == {"conversationId", "createdAt", "updatedAt"}
+        assert set(older) == {"conversationId", "title", "createdAt", "updatedAt"}
+        assert older["title"] is None
         assert older["createdAt"] == older["updatedAt"]
         assert client.get(CONVERSATIONS).json() == {"items": [newer, older]}
         path = f"{CONVERSATIONS}/{older['conversationId']}"
-        assert client.get(path).json() == {**older, "messages": []}
+        assert client.get(path).json() == {**older, "messages": [], "actionRefs": []}
 
         store: ConversationStore = app1.state.conversation_store
         assert client.portal is not None
@@ -397,7 +399,7 @@ def test_conversations_order_owner_and_restart(
             store.append_message, older["conversationId"], str(USER_A), "assistant", "您好"
         )
         older["updatedAt"] = answer["createdAt"]
-        expected_detail = {**older, "messages": [question, answer]}
+        expected_detail = {**older, "messages": [question, answer], "actionRefs": []}
         assert client.get(CONVERSATIONS).json() == {"items": [older, newer]}
         detail = client.get(path)
         assert detail.status_code == 200
@@ -439,7 +441,7 @@ def test_append_checks_owner_rolls_back_and_serializes_writes(settings: Settings
         with pytest.raises(aiosqlite.IntegrityError):
             await store.append_message(conversation_id, owner, cast(MessageRole, "tool"), "非法角色")
         assert await store.get_conversation_detail(conversation_id, owner) == {
-            **summary, "messages": [],
+            **summary, "messages": [], "actionRefs": [],
         }
 
         first, second = await asyncio.gather(
@@ -447,9 +449,204 @@ def test_append_checks_owner_rolls_back_and_serializes_writes(settings: Settings
             store.append_message(conversation_id, owner, "assistant", "第二条"),
         )
         assert await store.get_conversation_detail(conversation_id, owner) == {
-            **summary, "updatedAt": second["createdAt"], "messages": [first, second],
+            **summary, "updatedAt": second["createdAt"], "messages": [first, second], "actionRefs": [],
         }
 
     with TestClient(app, base_url=ORIGIN) as client:
         assert client.portal is not None
         client.portal.call(exercise_store, app.state.conversation_store)
+
+
+def _make_jwt(payload: dict[str, object]) -> str:
+    def _b64(obj: dict[str, object]) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{_b64({'alg': 'RS256', 'typ': 'JWT'})}.{_b64(payload)}.signature"
+
+
+def test_session_exchange_validates_bearer_sets_cookie_and_replaces_old(settings: Settings) -> None:
+    future_exp = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
+    jwt_a = _make_jwt({"sub": str(USER_A), "exp": future_exp})
+    jwt_b = _make_jwt({"sub": str(USER_B), "exp": future_exp})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/auth/me"
+        auth_header = request.headers.get("authorization")
+        if auth_header == f"Bearer {jwt_a}":
+            return httpx.Response(200, json={"data": {
+                "id": USER_A, "email": EMAIL_A, "displayName": "张三", "avatarUrl": None, "systemRole": "USER",
+            }})
+        if auth_header == f"Bearer {jwt_b}":
+            return httpx.Response(200, json={"data": {
+                "id": USER_B, "email": EMAIL_B, "displayName": "李四", "avatarUrl": None, "systemRole": "USER",
+            }})
+        return httpx.Response(401)
+
+    app = create_app(settings, transport=httpx.MockTransport(handler))
+    with TestClient(app, base_url=ORIGIN) as client:
+        first = client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {jwt_a}"},
+        )
+        assert first.status_code == 200
+        assert first.headers["cache-control"] == "no-store"
+        assert jwt_a not in first.text
+        body = first.json()
+        assert body["userId"] == str(USER_A)
+        assert body["displayName"] == "张三"
+        assert body["csrfToken"]
+        first_sid = client.cookies[SESSION_COOKIE_NAME]
+
+        me_a = client.get("/api/v1/auth/me")
+        assert me_a.status_code == 200
+        assert me_a.json()["id"] == str(USER_A)
+        assert me_a.json()["csrfToken"] == body["csrfToken"]
+
+        second = client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {jwt_b}"},
+        )
+        assert second.status_code == 200
+        assert second.json()["userId"] == str(USER_B)
+        assert client.cookies[SESSION_COOKIE_NAME] != first_sid
+        assert app.state.session_store.get(first_sid) is None
+
+
+def test_session_exchange_rejects_bad_origin_body_token_and_expired_jwt(settings: Settings) -> None:
+    past_exp = int((datetime.now(UTC) - timedelta(minutes=5)).timestamp())
+    expired_jwt = _make_jwt({"sub": str(USER_A), "exp": past_exp})
+    no_exp_jwt = _make_jwt({"sub": str(USER_A)})
+    valid_jwt = _make_jwt({"sub": str(USER_A), "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp())})
+    upstream_status = 200
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if upstream_status != 200:
+            return httpx.Response(upstream_status)
+        return httpx.Response(200, json={"data": {
+            "id": USER_A, "email": EMAIL_A, "displayName": "张三", "avatarUrl": None, "systemRole": "USER",
+        }})
+
+    app = create_app(settings, transport=httpx.MockTransport(handler))
+    with TestClient(app, base_url=ORIGIN) as client:
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": "http://evil.test", "Authorization": f"Bearer {valid_jwt}"},
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {valid_jwt}"},
+            content=b'{"extra":1}',
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN},
+        ).status_code == 401
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {expired_jwt}"},
+        ).status_code == 401
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {no_exp_jwt}"},
+        ).status_code == 401
+        upstream_status = 401
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {valid_jwt}"},
+        ).status_code == 401
+        upstream_status = 503
+        assert client.post(
+            "/api/v1/auth/session",
+            headers={"Origin": ORIGIN, "Authorization": f"Bearer {valid_jwt}"},
+        ).status_code == 503
+
+
+def test_soft_delete_conversation_enforces_ownership_active_guard_and_preserves_audit_rows(
+    settings: Settings, tmp_path: Path
+) -> None:
+    import sqlite3
+
+    backend = MockLocalHub()
+    app = create_app(settings, transport=httpx.MockTransport(backend))
+    with TestClient(app, base_url=ORIGIN) as client:
+        headers_a = write_headers(login(client, EMAIL_A).json()["csrfToken"])
+        first = client.post(CONVERSATIONS, headers=headers_a).json()
+        second = client.post(CONVERSATIONS, headers=headers_a).json()
+        conv_id = first["conversationId"]
+        path = f"{CONVERSATIONS}/{conv_id}"
+
+        store: ConversationStore = app.state.conversation_store
+        assert client.portal is not None
+        client.portal.call(store.append_message, conv_id, str(USER_A), "user", "保留用于审计")
+
+        # 缺少 CSRF 应被拦截
+        assert client.delete(path, headers={"Origin": ORIGIN}).status_code == 403
+
+        # 正在流式生成中返回 409 且不删库
+        app.state.active_conversations.add(conv_id)
+        try:
+            conflict = client.delete(path, headers=headers_a)
+            assert conflict.status_code == 409
+            assert conflict.headers.get("cache-control") == "no-store"
+        finally:
+            app.state.active_conversations.discard(conv_id)
+
+        # 跨用户删除返回 404 且不影响原会话
+        client.cookies.clear()
+        headers_b = write_headers(login(client, EMAIL_B).json()["csrfToken"])
+        assert client.delete(path, headers=headers_b).status_code == 404
+
+        # 本人正常逻辑删除返回 204，列表/详情/流式/重复删除均隐藏为 404
+        client.cookies.clear()
+        headers_a = write_headers(login(client, EMAIL_A).json()["csrfToken"])
+        deleted = client.delete(path, headers=headers_a)
+        assert deleted.status_code == 204
+        assert deleted.headers.get("cache-control") == "no-store"
+        assert [item["conversationId"] for item in client.get(CONVERSATIONS).json()["items"]] == [
+            second["conversationId"]
+        ]
+        assert client.get(path).status_code == 404
+        assert client.post(f"{path}/messages/stream", headers=headers_a, json={"content": "hi"}).status_code == 404
+        assert client.delete(path, headers=headers_a).status_code == 404
+
+    # 验证底层 SQLite 仍保留记录与消息，且 deleted_at 非空
+    with sqlite3.connect(settings.agent_sqlite_path) as conn:
+        row = conn.execute(
+            "SELECT deleted_at FROM conversations WHERE conversation_id = ?", (conv_id,)
+        ).fetchone()
+        assert row is not None and row[0] is not None
+        msg_count = conn.execute(
+            "SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = ?", (conv_id,)
+        ).fetchone()[0]
+        assert msg_count == 1
+
+    # 验证老库（无 deleted_at 列）启动自动迁移并支持软删
+    legacy_db = tmp_path / "legacy_no_deleted_at.sqlite3"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.executescript(f"""
+            CREATE TABLE conversations (
+                conversation_id TEXT PRIMARY KEY,
+                owner_user_id TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE conversation_messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO conversations VALUES ('c-legacy', '{USER_A}', '老会话', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00');
+        """)
+    legacy_app = create_app(
+        settings.model_copy(update={"agent_sqlite_path": legacy_db}),
+        transport=httpx.MockTransport(MockLocalHub()),
+    )
+    with TestClient(legacy_app, base_url=ORIGIN) as client:
+        headers = write_headers(login(client, EMAIL_A).json()["csrfToken"])
+        assert len(client.get(CONVERSATIONS).json()["items"]) == 1
+        assert client.delete(f"{CONVERSATIONS}/c-legacy", headers=headers).status_code == 204
+        assert client.get(CONVERSATIONS).json()["items"] == []

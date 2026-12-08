@@ -26,9 +26,18 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-v4"
     rule_min_score: float = Field(default=0.45, ge=0.0, le=1.0, allow_inf_nan=False)
     rule_top_k: int = Field(default=4, ge=1, le=6)
-    allowed_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:8000"])
+    allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        ]
+    )
     request_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     llm_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    llm_max_retries: int = Field(default=3, ge=0, le=5)
+    llm_retry_base_delay_seconds: float = Field(default=0.5, ge=0.0, le=10.0, allow_inf_nan=False) # 退避基础等待时间
+    llm_retry_total_budget_seconds: float = Field(default=45.0, gt=0, allow_inf_nan=False) # 重试总耗时上限
 
     @field_validator("localhub_base_url", "qdrant_url", "dashscope_base_url")
     @classmethod

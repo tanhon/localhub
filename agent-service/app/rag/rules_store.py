@@ -16,6 +16,7 @@ from .embeddings import EMBEDDING_DIMENSIONS, AsyncDashScopeEmbeddingClient, Emb
 _RULES_UNAVAILABLE_MESSAGE = "公开规则知识库当前暂不可用，请稍后重试。"
 
 
+# 单条规则命中结果
 class RuleSearchHit(TypedDict):
     citationId: str
     title: str
@@ -226,6 +227,7 @@ def _format_hits(points: Sequence[models.ScoredPoint]) -> list[RuleSearchHit]:
     return hits
 
 
+# 异步检索服务类
 class AsyncRulesRetriever:
     def __init__(
         self,
@@ -295,7 +297,7 @@ class AsyncRulesRetriever:
             ResponseHandlingException,
             httpx.HTTPError,
             TimeoutError,
-            AssertionError,  # Qdrant 客户端在查询响应缺少 result 时抛出断言。
+            AssertionError,  # Qdrant 客户端在查询响应缺少 result 时抛出断言
             AttributeError,
             KeyError,
             OverflowError,

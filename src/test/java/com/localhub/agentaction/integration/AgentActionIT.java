@@ -525,29 +525,36 @@ class AgentActionIT {
     }
 
     @Test
-    void confirmRefusesCancellationAndStillChecksTheAccountVersion() throws Exception {
-        String actionId = UUID.randomUUID().toString();
+    void confirmCancelsReservationAfterCheckingAccountVersion() throws Exception {
         String bearer = bearer(userId, 0L);
-        jdbc.update("""
-                INSERT INTO agent_action
-                    (id, user_id, prepare_request_id, action_type, session_id, target_id,
-                     summary_json, expires_at, created_at, updated_at)
-                VALUES (?, ?, 'unsupported-cancellation', 'CANCEL_RESERVATION', ?, 1,
-                        JSON_OBJECT(), UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))
-                """, actionId, userId, sessionId);
+        String reserveActionId = prepareReserve(bearer, "it-reserve-before-cancel");
+        JsonNode reserveSnapshot = confirm(bearer, reserveActionId);
+        long reservationId = reserveSnapshot.path("result").path("reservationOrderId").asLong();
 
-        mvc.perform(confirmRequest(bearer, actionId))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("当前版本暂不支持确认该操作类型"));
-        assertEquals("PENDING", storedStatus(actionId));
-        assertNull(storedConfirmedAt(actionId));
+        var cancelReq = post(PATH)
+                .header(HttpHeaders.AUTHORIZATION, bearer)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of(
+                        "prepareRequestId", "it-cancel-reservation",
+                        "actionType", "CANCEL_RESERVATION",
+                        "sessionId", sessionId,
+                        "targetId", reservationId
+                )));
+        var cancelResp = mvc.perform(cancelReq)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.actionType").value("CANCEL_RESERVATION"))
+                .andExpect(jsonPath("$.data.targetId").value(reservationId))
+                .andExpect(jsonPath("$.data.status").value("PENDING"))
+                .andReturn().getResponse();
+        String cancelActionId = json.readTree(cancelResp.getContentAsByteArray()).path("data").path("actionId").asString();
 
-        changePassword();
-        assertUnauthorizedConfirm(bearer, actionId);
-        assertEquals("PENDING", storedStatus(actionId));
-        assertNull(storedConfirmedAt(actionId));
-        assertEquals(0, waitlistCount());
-        assertEquals(0, orderCount());
+        mvc.perform(confirmRequest(bearer, cancelActionId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.result.reservationOrderId").value(reservationId));
+        assertEquals("SUCCEEDED", storedStatus(cancelActionId));
+        assertEquals(2, jdbc.queryForObject(
+                "SELECT remaining_capacity FROM activity_session WHERE id = ?", Integer.class, sessionId));
     }
 
     private long insertUser(String name, String passwordHash) {

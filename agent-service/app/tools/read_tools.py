@@ -155,7 +155,8 @@ def _argument_error(model: type[ToolArguments], error: ValidationError) -> dict[
     field_name = next(iter(issue["loc"]), None) # 取出出错位置的信息
     field = model.model_fields.get(field_name) if isinstance(field_name, str) else None
     if field_name is None and issue["type"] == "value_error":
-        message = "结束日期不能早于开始日期，请调整日期范围。"
+        raw_msg = str(issue.get("msg", "")).removeprefix("Value error, ").strip()
+        message = raw_msg or "请检查参数组合是否满足约束条件。"
     elif field is not None:
         message = f"请检查参数 {field_name}：{field.description}。"
     else:

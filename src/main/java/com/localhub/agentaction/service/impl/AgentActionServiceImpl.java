@@ -19,12 +19,17 @@ import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.reservation.domain.ReservationOrder;
+import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.dto.CreateReservationRequest;
 import com.localhub.reservation.dto.ReservationResponse;
 import com.localhub.reservation.mapper.ReservationOrderMapper;
 import com.localhub.reservation.service.ReservationService;
 import com.localhub.venue.mapper.VenueMapper;
+import com.localhub.waitlist.domain.WaitlistEntry;
+import com.localhub.waitlist.domain.WaitlistStatus;
 import com.localhub.waitlist.dto.CreateWaitlistRequest;
+import com.localhub.waitlist.dto.WaitlistResponse;
 import com.localhub.waitlist.mapper.WaitlistEntryMapper;
 import com.localhub.waitlist.service.WaitlistService;
 import org.springframework.beans.factory.annotation.Value;
@@ -211,24 +216,44 @@ public class AgentActionServiceImpl implements AgentActionService {
             return new ConfirmOutcome(ConfirmDecision.EXPIRED_NOW, null);
         }
 
-        // 当前阶段尚不支持确认的操作类型
+        // 预约和候补服务都按活动、场次、账号的顺序加锁并复核账号版本
         AgentActionType type = action.getActionType();
-        if (type != AgentActionType.RESERVE && type != AgentActionType.JOIN_WAITLIST) {
+        AgentActionResult result;
+
+        if (type == AgentActionType.RESERVE) {
+            ReservationResponse reservation = reservationService.createReservation(
+                    userId, new CreateReservationRequest(action.getSessionId()), authVersion);
+
+            result = new AgentActionResult(reservation.id(), null);
+        } else if (type == AgentActionType.JOIN_WAITLIST) {
+            WaitlistResponse waitlist = waitlistService.apply(
+                    userId, new CreateWaitlistRequest(action.getSessionId()), authVersion);
+
+            result = new AgentActionResult(null, waitlist.id());
+        } else if (type == AgentActionType.CANCEL_RESERVATION) {
+            if (action.getTargetId() == null) {
+                accountWriteGuard.requireCurrent(userId, authVersion);
+                throw new BusinessException(ErrorCode.CONFLICT, "取消预约缺少目标记录");
+            }
+            ReservationResponse cancelled = reservationService.cancelReservation(
+                    userId, action.getTargetId(), authVersion);
+
+            result = new AgentActionResult(cancelled.id(), null);
+        } else if (type == AgentActionType.CANCEL_WAITLIST) {
+            if (action.getTargetId() == null) {
+                accountWriteGuard.requireCurrent(userId, authVersion);
+                throw new BusinessException(ErrorCode.CONFLICT, "取消候补缺少目标记录");
+            }
+            WaitlistResponse cancelled = waitlistService.cancel(
+                    userId, action.getTargetId(), authVersion);
+
+            result = new AgentActionResult(null, cancelled.id());
+        } else {
             accountWriteGuard.requireCurrent(userId, authVersion);
 
             return new ConfirmOutcome(ConfirmDecision.UNSUPPORTED_TYPE, null);
         }
 
-        // 预约和候补服务都按活动、场次、账号的顺序加锁并复核账号版本
-        AgentActionResult result;
-        if (type == AgentActionType.RESERVE) {
-            ReservationResponse reservation = reservationService.createReservation(
-                    userId, new CreateReservationRequest(action.getSessionId()), authVersion);
-            result = new AgentActionResult(reservation.id(), null);
-        } else {
-            var waitlist = waitlistService.apply(userId, new CreateWaitlistRequest(action.getSessionId()), authVersion);
-            result = new AgentActionResult(null, waitlist.id());
-        }
         String resultJson = json.writeValueAsString(result);
         LocalDateTime confirmedAt = nowUtc();
 
@@ -328,13 +353,20 @@ public class AgentActionServiceImpl implements AgentActionService {
      *  校验操作类型
      */
     private static void validateActionType(PrepareAgentActionRequest request) {
-        if (request.actionType() != AgentActionType.RESERVE && request.actionType() != AgentActionType.JOIN_WAITLIST) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "当前版本暂不支持该操作类型");
+        AgentActionType type = request.actionType();
+        if (type == AgentActionType.RESERVE || type == AgentActionType.JOIN_WAITLIST) {
+            if (request.targetId() != null) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "目标记录ID与操作类型不匹配");
+            }
+            return;
         }
-
-        if (request.targetId() != null) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "目标记录ID与操作类型不匹配");
+        if (type == AgentActionType.CANCEL_RESERVATION || type == AgentActionType.CANCEL_WAITLIST) {
+            if (request.targetId() == null) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "取消操作必须提供目标记录ID");
+            }
+            return;
         }
+        throw new BusinessException(ErrorCode.BAD_REQUEST, "当前版本暂不支持该操作类型");
     }
 
     /**
@@ -362,17 +394,36 @@ public class AgentActionServiceImpl implements AgentActionService {
         }
 
         Activity activity = activityMapper.selectById(session.getActivityId());
-        validateEligibility(activity, session, LocalDateTime.now(clock));
-
-        if (activitySessionMapper.isHotSession(sessionId)) {
-            throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
+        if (activity == null) {
+            throw new BusinessException(ErrorCode.CONFLICT, "活动尚未发布或已经取消");
         }
 
-        if (reservationOrderMapper.countConfirmedByUserIdAndSessionId(userId, sessionId) > 0) {
-            throw new BusinessException(ErrorCode.CONFLICT, "你已经预约过该场次");
-        }
+        LocalDateTime now = LocalDateTime.now(clock);
+        AgentActionType type = request.actionType();
 
-        validateCapacityAndQueue(userId, request.actionType(), session);
+        if (type == AgentActionType.CANCEL_RESERVATION) {
+            if (activitySessionMapper.isHotSession(sessionId)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
+            }
+            preflightCancelReservation(userId, session, request.targetId(), now);
+        } else if (type == AgentActionType.CANCEL_WAITLIST) {
+            if (activitySessionMapper.isHotSession(sessionId)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
+            }
+            preflightCancelWaitlist(userId, session, request.targetId());
+        } else {
+            validateEligibility(activity, session, now);
+
+            if (activitySessionMapper.isHotSession(sessionId)) {
+                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
+            }
+
+            if (reservationOrderMapper.countConfirmedByUserIdAndSessionId(userId, sessionId) > 0) {
+                throw new BusinessException(ErrorCode.CONFLICT, "你已经预约过该场次");
+            }
+
+            validateCapacityAndQueue(userId, type, session);
+        }
 
         String venueName = venueMapper.selectById(activity.getVenueId()).getName();
 
@@ -383,8 +434,40 @@ public class AgentActionServiceImpl implements AgentActionService {
                 session.getStartTime().atZone(clock.getZone()).toInstant(),
                 session.getEndTime().atZone(clock.getZone()).toInstant(),
                 session.getRemainingCapacity(),
-                summarize(request.actionType(), session.getRemainingCapacity())
+                summarize(type, session.getRemainingCapacity())
         );
+    }
+
+    private void preflightCancelReservation(long userId, ActivitySession session, long reservationId, LocalDateTime now) {
+        ReservationOrder order = reservationOrderMapper.selectById(reservationId);
+        if (order == null || !Objects.equals(order.getUserId(), userId)) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "预约订单不存在");
+        }
+        if (!Objects.equals(order.getSessionId(), session.getId())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "目标预约与场次不匹配");
+        }
+        if (order.getStatus() != ReservationStatus.CONFIRMED) {
+            throw new BusinessException(ErrorCode.CONFLICT, "当前预约状态不允许取消");
+        }
+        if (session.getStatus() != ActivitySessionStatus.SCHEDULED) {
+            throw new BusinessException(ErrorCode.CONFLICT, "活动场次状态已变化，暂时不能取消预约");
+        }
+        if (!now.isBefore(session.getBookingEndTime())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "已经超过预约取消时间");
+        }
+    }
+
+    private void preflightCancelWaitlist(long userId, ActivitySession session, long entryId) {
+        WaitlistEntry entry = waitlistEntryMapper.selectOwnedById(userId, entryId);
+        if (entry == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "候补记录不存在");
+        }
+        if (!Objects.equals(entry.getSessionId(), session.getId())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "目标候补与场次不匹配");
+        }
+        if (entry.getStatus() != WaitlistStatus.WAITING) {
+            throw new BusinessException(ErrorCode.CONFLICT, "当前候补状态不允许取消");
+        }
     }
 
     /**
@@ -439,6 +522,12 @@ public class AgentActionServiceImpl implements AgentActionService {
      *  根据剩余名额决定返回的提示内容
      */
     private String summarize(AgentActionType type, int remainingCapacity) {
+        if (type == AgentActionType.CANCEL_RESERVATION) {
+            return "准备取消预约，确认后名额将释放。";
+        }
+        if (type == AgentActionType.CANCEL_WAITLIST) {
+            return "准备取消候补排队。";
+        }
         if (type == AgentActionType.JOIN_WAITLIST) {
             return "准备加入候补。";
         }

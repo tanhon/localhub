@@ -18,6 +18,7 @@ import com.localhub.agentaction.mapper.AgentActionMapper;
 import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.reservation.domain.ReservationOrder;
 import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.dto.CreateReservationRequest;
 import com.localhub.reservation.dto.ReservationResponse;
@@ -25,6 +26,7 @@ import com.localhub.reservation.mapper.ReservationOrderMapper;
 import com.localhub.reservation.service.ReservationService;
 import com.localhub.venue.domain.Venue;
 import com.localhub.venue.mapper.VenueMapper;
+import com.localhub.waitlist.domain.WaitlistEntry;
 import com.localhub.waitlist.domain.WaitlistStatus;
 import com.localhub.waitlist.dto.CreateWaitlistRequest;
 import com.localhub.waitlist.dto.WaitlistResponse;
@@ -145,14 +147,64 @@ class AgentActionServiceImplTest {
 
     @ParameterizedTest
     @EnumSource(value = AgentActionType.class, names = {"CANCEL_RESERVATION", "CANCEL_WAITLIST"})
-    void prepareRejectsUnsupportedActionTypes(AgentActionType type) {
-        var request = new PrepareAgentActionRequest(REQUEST_ID, type, SESSION_ID, 77L);
+    void prepareRejectsCancellationWithoutTargetId(AgentActionType type) {
+        var request = new PrepareAgentActionRequest(REQUEST_ID, type, SESSION_ID, null);
 
         var error = assertThrows(BusinessException.class, () -> service.prepare(USER_ID, request));
 
         assertEquals(ErrorCode.BAD_REQUEST, error.getErrorCode());
-        assertTrue(error.getMessage().contains("暂不支持"));
+        assertEquals("取消操作必须提供目标记录ID", error.getMessage());
         verifyNoInteractions(actions, sessions, transactions);
+    }
+
+    @Test
+    void prepareSupportsCancelReservation() {
+        var request = new PrepareAgentActionRequest(REQUEST_ID, AgentActionType.CANCEL_RESERVATION, SESSION_ID, RESERVATION_ID);
+        var order = new ReservationOrder();
+        order.setId(RESERVATION_ID);
+        order.setUserId(USER_ID);
+        order.setSessionId(SESSION_ID);
+        order.setStatus(ReservationStatus.CONFIRMED);
+
+        existingSession(2);
+        existingActivity(ActivityStatus.PUBLISHED);
+        when(sessions.isHotSession(SESSION_ID)).thenReturn(false);
+        when(reservations.selectById(RESERVATION_ID)).thenReturn(order);
+        existingVenue();
+        writeTransaction();
+        when(actions.insert(any(AgentAction.class))).thenReturn(1);
+
+        AgentActionResponse response = service.prepare(USER_ID, request);
+
+        assertEquals(AgentActionType.CANCEL_RESERVATION, response.actionType());
+        assertEquals(RESERVATION_ID, response.targetId());
+        assertEquals(PENDING, response.status());
+        assertTrue(response.card().summary().contains("取消预约"));
+    }
+
+    @Test
+    void prepareSupportsCancelWaitlist() {
+        var request = new PrepareAgentActionRequest(REQUEST_ID, AgentActionType.CANCEL_WAITLIST, SESSION_ID, WAITLIST_ENTRY_ID);
+        var entry = new WaitlistEntry();
+        entry.setId(WAITLIST_ENTRY_ID);
+        entry.setUserId(USER_ID);
+        entry.setSessionId(SESSION_ID);
+        entry.setStatus(WaitlistStatus.WAITING);
+
+        existingSession(0);
+        existingActivity(ActivityStatus.PUBLISHED);
+        when(sessions.isHotSession(SESSION_ID)).thenReturn(false);
+        when(waitlist.selectOwnedById(USER_ID, WAITLIST_ENTRY_ID)).thenReturn(entry);
+        existingVenue();
+        writeTransaction();
+        when(actions.insert(any(AgentAction.class))).thenReturn(1);
+
+        AgentActionResponse response = service.prepare(USER_ID, request);
+
+        assertEquals(AgentActionType.CANCEL_WAITLIST, response.actionType());
+        assertEquals(WAITLIST_ENTRY_ID, response.targetId());
+        assertEquals(PENDING, response.status());
+        assertTrue(response.card().summary().contains("取消候补"));
     }
 
     @ParameterizedTest
@@ -844,20 +896,44 @@ class AgentActionServiceImplTest {
         assertNull(row.getConfirmedAt());
     }
 
-    @ParameterizedTest
-    @EnumSource(value = AgentActionType.class, names = {"CANCEL_RESERVATION", "CANCEL_WAITLIST"})
-    void confirmChecksTheAccountBeforeRefusingACancellation(AgentActionType type) {
+    @Test
+    void confirmExecutesCancelReservationAndMarksSucceeded() {
         var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
-        row.setActionType(type);
-        row.setTargetId(1L);
+        row.setActionType(AgentActionType.CANCEL_RESERVATION);
+        row.setTargetId(RESERVATION_ID);
         writeTransaction();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(reservationService.cancelReservation(USER_ID, RESERVATION_ID, AUTH_VERSION))
+                .thenReturn(new ReservationResponse(RESERVATION_ID, SESSION_ID, ReservationStatus.CANCELLED, BUSINESS_NOW, BUSINESS_NOW));
+        when(actions.markSucceeded(ACTION_ID, USER_ID,
+                json.writeValueAsString(new AgentActionResult(RESERVATION_ID, null)), UPDATED_AT, UPDATED_AT)).thenReturn(1);
 
-        assertConfirmFailure(ErrorCode.BAD_REQUEST, "当前版本暂不支持确认该操作类型");
+        AgentActionResponse response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
 
-        assertEquals(PENDING, row.getStatus());
-        assertNull(row.getConfirmedAt());
-        verifyGuardedPhaseACommit();
+        assertEquals(SUCCEEDED, response.status());
+        assertEquals(RESERVATION_ID, response.result().reservationOrderId());
+        assertNull(response.result().waitlistEntryId());
+        verify(reservationService).cancelReservation(USER_ID, RESERVATION_ID, AUTH_VERSION);
+    }
+
+    @Test
+    void confirmExecutesCancelWaitlistAndMarksSucceeded() {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        row.setActionType(AgentActionType.CANCEL_WAITLIST);
+        row.setTargetId(WAITLIST_ENTRY_ID);
+        writeTransaction();
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(waitlistService.cancel(USER_ID, WAITLIST_ENTRY_ID, AUTH_VERSION))
+                .thenReturn(new WaitlistResponse(WAITLIST_ENTRY_ID, SESSION_ID, WaitlistStatus.CANCELLED, BUSINESS_NOW, null, BUSINESS_NOW));
+        when(actions.markSucceeded(ACTION_ID, USER_ID,
+                json.writeValueAsString(new AgentActionResult(null, WAITLIST_ENTRY_ID)), UPDATED_AT, UPDATED_AT)).thenReturn(1);
+
+        AgentActionResponse response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertEquals(SUCCEEDED, response.status());
+        assertNull(response.result().reservationOrderId());
+        assertEquals(WAITLIST_ENTRY_ID, response.result().waitlistEntryId());
+        verify(waitlistService).cancel(USER_ID, WAITLIST_ENTRY_ID, AUTH_VERSION);
     }
 
     private AgentAction pendingWaitlistAction() {

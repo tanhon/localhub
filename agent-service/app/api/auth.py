@@ -1,3 +1,8 @@
+import base64
+import json
+import math
+import re
+from datetime import UTC, datetime
 from typing import Annotated, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -18,6 +23,45 @@ from app.clients.localhub import NO_STORE, LocalHubClient
 
 
 router = APIRouter(prefix="/api/v1/auth")
+
+_BEARER_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
+
+
+def _extract_bearer_token(request: Request) -> str:
+    raw = request.headers.get("authorization", "").strip()
+    scheme, separator, token = raw.partition(" ")
+    token = token.strip()
+    if (
+        not separator
+        or scheme.lower() != "bearer"
+        or not token
+        or not _BEARER_TOKEN_PATTERN.fullmatch(token)
+    ):
+        raise HTTPException(401, "请先登录", headers=NO_STORE)
+    return token
+
+
+def _extract_jwt_expires_at(access_token: str) -> datetime:
+    parts = access_token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE)
+    payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE) from None
+    if not isinstance(payload, dict):
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE)
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE)
+    try:
+        expires_at = datetime.fromtimestamp(exp, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE) from None
+    if expires_at <= datetime.now(UTC):
+        raise HTTPException(401, "登录令牌无效或已过期", headers=NO_STORE)
+    return expires_at
 
 
 class LoginRequest(BaseModel):
@@ -72,6 +116,27 @@ async def login(request: Request, response: Response) -> LoginResult:
     set_session_cookie(request, response, session_id, session)
     return LoginResult(
         userId=str(user.user_id),
+        displayName=user.display_name,
+        expiresAt=session.expires_at.isoformat(),
+        csrfToken=session.csrf_token,
+    )
+
+
+@router.post("/session", dependencies=[Depends(require_allowed_origin)])
+async def exchange_session(request: Request, response: Response) -> LoginResult:
+    if await request.body():
+        raise HTTPException(400, "会话桥接请求不支持请求体", headers=NO_STORE)
+    access_token = _extract_bearer_token(request)
+    client: LocalHubClient = request.app.state.localhub_client
+    store: SessionStore = request.app.state.session_store
+    user = await client.get_current_user(access_token)
+    expires_at = _extract_jwt_expires_at(access_token)
+    session_id, session = store.create(
+        access_token, expires_at, request.cookies.get(SESSION_COOKIE_NAME)
+    )
+    set_session_cookie(request, response, session_id, session)
+    return LoginResult(
+        userId=str(user.id),
         displayName=user.display_name,
         expiresAt=session.expires_at.isoformat(),
         csrfToken=session.csrf_token,

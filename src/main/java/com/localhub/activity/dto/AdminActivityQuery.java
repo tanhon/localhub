@@ -69,6 +69,24 @@ public record AdminActivityQuery(
     }
 
     /**
+     * 创建只替换创建者ID的新查询条件，用于主办方视角强制锁定本人数据
+     *
+     * @param scopedCreatorId 强制限定的创建者ID
+     * @return 新的查询条件
+     */
+    public AdminActivityQuery withCreatorId(Long scopedCreatorId) {
+        return new AdminActivityQuery(
+                keyword,
+                status,
+                categoryId,
+                venueId,
+                scopedCreatorId,
+                pageNum,
+                pageSize
+        );
+    }
+
+    /**
      * 计算当前页在数据库查询中的偏移量
      *
      * @return 数据库查询偏移量

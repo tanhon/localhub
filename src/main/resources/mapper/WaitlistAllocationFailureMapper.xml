@@ -5,30 +5,33 @@
 
     <!-- 总数和列表共用筛选条件；没有事件 ID 时查询全部已归档记录 -->
     <sql id="archivedConditions">
-        WHERE dead_lettered_at IS NOT NULL
+        WHERE f.dead_lettered_at IS NOT NULL
         <if test="eventId != null">
-            AND event_id = #{eventId}
+            AND f.event_id = #{eventId}
         </if>
     </sql>
 
     <select id="countArchived" resultType="long">
         SELECT COUNT(*)
-        FROM waitlist_allocation_failure
+        FROM waitlist_allocation_failure f
         <include refid="archivedConditions"/>
     </select>
 
     <select id="listArchived" resultType="com.localhub.waitlist.dto.AdminWaitlistFailureResponse">
         SELECT
-            failure_key AS id,
-            event_id AS eventId,
-            source_queue AS sourceQueue,
-            COALESCE(failure_code, 'UNKNOWN') AS failureCode,
-            exception_type AS exceptionType,
-            broker_reason AS brokerReason,
-            dead_lettered_at AS deadLetteredAt
-        FROM waitlist_allocation_failure
+            f.failure_key AS id,
+            f.event_id AS eventId,
+            f.source_queue AS sourceQueue,
+            COALESCE(f.failure_code, 'UNKNOWN') AS failureCode,
+            f.exception_type AS exceptionType,
+            f.broker_reason AS brokerReason,
+            f.dead_lettered_at AS deadLetteredAt,
+            e.status AS eventStatus,
+            e.publish_status AS publishStatus
+        FROM waitlist_allocation_failure f
+        LEFT JOIN outbox_event e ON e.id = f.event_id
         <include refid="archivedConditions"/>
-        ORDER BY dead_lettered_at DESC, failure_key DESC
+        ORDER BY f.dead_lettered_at DESC, f.failure_key DESC
         LIMIT #{offset}, #{limit}
     </select>
 </mapper>

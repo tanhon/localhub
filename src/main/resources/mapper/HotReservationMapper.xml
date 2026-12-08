@@ -33,6 +33,25 @@
         </constructor>
     </resultMap>
 
+    <resultMap id="hotSessionSummaryMap" type="com.localhub.hotreservation.dto.AdminHotSessionSummary">
+        <constructor>
+            <idArg column="session_id" javaType="_long"/>
+            <arg column="activity_id" javaType="long"/>
+            <arg column="activity_title" javaType="string"/>
+            <arg column="start_time" javaType="java.time.LocalDateTime"/>
+            <arg column="end_time" javaType="java.time.LocalDateTime"/>
+            <arg column="capacity" javaType="int"/>
+            <arg column="remaining_capacity" javaType="int"/>
+            <arg column="session_status" javaType="string"/>
+            <arg column="phase" javaType="com.localhub.hotreservation.domain.HotSessionPhase"/>
+            <arg column="generation" javaType="_long"/>
+            <arg column="consumer_fence" javaType="_long"/>
+            <arg column="processed_offset" javaType="_long"/>
+            <arg column="barrier_id" javaType="string"/>
+            <arg column="barrier_after" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
     <sql id="stateColumns">
         session_id, phase, generation, consumer_fence, processed_offset, barrier_id, barrier_after
     </sql>
@@ -60,6 +79,29 @@
         FROM hot_session_control
         WHERE phase IN ('PENDING', 'INITIALIZING', 'READY', 'DRAINING', 'PAUSED', 'RECOVERY_DRAINING', 'RECOVERED')
         ORDER BY session_id
+    </select>
+
+    <select id="selectHotSessionSummaries" resultMap="hotSessionSummaryMap">
+        SELECT
+            h.session_id,
+            s.activity_id,
+            a.title AS activity_title,
+            s.start_time,
+            s.end_time,
+            s.capacity,
+            s.remaining_capacity,
+            s.status AS session_status,
+            h.phase,
+            h.generation,
+            h.consumer_fence,
+            h.processed_offset,
+            h.barrier_id,
+            h.barrier_after
+        FROM hot_session_control h
+        LEFT JOIN activity_session s ON s.id = h.session_id
+        LEFT JOIN activity a ON a.id = s.activity_id
+        WHERE h.phase NOT IN ('DISABLED', 'RETIRED')
+        ORDER BY h.session_id
     </select>
 
     <select id="selectMaintenanceSessionIds" resultType="long">

@@ -43,17 +43,36 @@ public record PublicActivityQuery(
 
         @Positive(message = "每页数量必须大于0")
         @Max(value = 100, message = "每页数量不能超过100")
-        Integer pageSize
+        Integer pageSize,
+
+        Boolean hotOnly,
+
+        PublicActivitySort sort
 ) {
 
     private static final int DEFAULT_PAGE_NUM = 1;
     private static final int DEFAULT_PAGE_SIZE = 12;
 
     /**
-     * 为未传入的分页参数设置默认值
+     * 为未传入的分页与排序参数设置默认值
      */
     public PublicActivityQuery {
         pageNum = pageNum == null ? DEFAULT_PAGE_NUM : pageNum;
         pageSize = pageSize == null ? DEFAULT_PAGE_SIZE : pageSize;
+        hotOnly = Boolean.TRUE.equals(hotOnly);
+        sort = sort == null ? PublicActivitySort.HOT_FIRST : sort;
+    }
+
+    public PublicActivityQuery(
+            String keyword,
+            Long categoryId,
+            String city,
+            String district,
+            LocalDate beginDate,
+            LocalDate endDate,
+            Integer pageNum,
+            Integer pageSize
+    ) {
+        this(keyword, categoryId, city, district, beginDate, endDate, pageNum, pageSize, Boolean.FALSE, PublicActivitySort.HOT_FIRST);
     }
 }

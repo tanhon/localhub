@@ -202,7 +202,8 @@ public class WaitlistServiceImpl implements WaitlistService {
                         buildStatusHint(
                                 row,
                                 now
-                        )
+                        ),
+                        row.isHotMode()
                 ))
                 .toList();
 

@@ -28,4 +28,23 @@ localhub:
     rabbitmq:
       enabled: true
       allocation-consumer:
+        enabled: true
         dead-letter-consumers-per-queue: 4
+
+  waitlist:
+    capacity-events:
+      enabled: true
+
+  outbox:
+    publication:
+      enabled: true
+
+  activity:
+    detail-warmup:
+      enabled: true
+      activity-ids: [1808, 2324]
+
+  hot-reservation:
+    enabled: true
+    session-ids: [6179, 8243]
+    stream-nodes: ["127.0.0.1:5552", "127.0.0.1:5553", "127.0.0.1:5554"]

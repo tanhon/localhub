@@ -230,6 +230,67 @@ class PublicActivityReadIT {
                 .andExpect(jsonPath("$.data.sessions").isEmpty());
     }
 
+    @Test
+    void publicListAndDetail_shouldExposeHotSessionFlagsSortingAndFilter() throws Exception {
+        long earlierNormal = publishActivity("更早开场的普通活动");
+        long laterHot = publishActivity("稍晚开场的热点活动");
+        long pausedHot = publishActivity("暂停中的热点活动");
+
+        insertSession(earlierNormal, NOW.plusHours(2), NOW.plusHours(1));
+        long hotSessionId = insertSessionReturningId(laterHot, NOW.plusHours(5), NOW.plusHours(4));
+        long pausedSessionId = insertSessionReturningId(pausedHot, NOW.plusHours(6), NOW.plusHours(5));
+
+        jdbc.update("INSERT INTO hot_session_control(session_id, phase) VALUES (?, 'READY')", hotSessionId);
+        jdbc.update("INSERT INTO hot_session_control(session_id, phase) VALUES (?, 'PAUSED')", pausedSessionId);
+
+        // 默认 HOT_FIRST：热点活动排在更早开场的普通活动之前
+        mvc.perform(get("/api/activities").param("categoryId", String.valueOf(categoryId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(3))
+                .andExpect(jsonPath("$.data.records[0].id").value(laterHot))
+                .andExpect(jsonPath("$.data.records[0].hasHotSession").value(true))
+                .andExpect(jsonPath("$.data.records[1].id").value(pausedHot))
+                .andExpect(jsonPath("$.data.records[1].hasHotSession").value(true))
+                .andExpect(jsonPath("$.data.records[2].id").value(earlierNormal))
+                .andExpect(jsonPath("$.data.records[2].hasHotSession").value(false));
+
+        // sort=TIME：按开场时间纯升序
+        mvc.perform(get("/api/activities")
+                        .param("categoryId", String.valueOf(categoryId))
+                        .param("sort", "TIME"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.records[0].id").value(earlierNormal))
+                .andExpect(jsonPath("$.data.records[1].id").value(laterHot));
+
+        // hotOnly=true：仅返回存在活跃热点场次的活动
+        mvc.perform(get("/api/activities")
+                        .param("categoryId", String.valueOf(categoryId))
+                        .param("hotOnly", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(2))
+                .andExpect(jsonPath("$.data.records[0].id").value(laterHot))
+                .andExpect(jsonPath("$.data.records[1].id").value(pausedHot));
+
+        // 详情接口正确区分 hotMode 与 hotPaused
+        mvc.perform(get("/api/activities/{id}", laterHot))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sessions[0].hotMode").value(true))
+                .andExpect(jsonPath("$.data.sessions[0].hotPaused").value(false));
+
+        mvc.perform(get("/api/activities/{id}", pausedHot))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sessions[0].hotMode").value(true))
+                .andExpect(jsonPath("$.data.sessions[0].hotPaused").value(true));
+    }
+
+    private long insertSessionReturningId(long activityId, LocalDateTime start, LocalDateTime bookingEnd) {
+        return insert("""
+                INSERT INTO activity_session(activity_id, start_time, end_time, booking_start_time, booking_end_time,
+                                             capacity, remaining_capacity)
+                VALUES (?, ?, ?, ?, ?, 10, 10)
+                """, activityId, start, start.plusHours(1), NOW.minusDays(1), bookingEnd);
+    }
+
     private long publishActivity(String title) {
         return insert("""
                 INSERT INTO activity(category_id, venue_id, creator_id, title, summary, description, status, published_at)

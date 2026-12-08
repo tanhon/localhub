@@ -4,12 +4,13 @@ import com.baomidou.mybatisplus.annotation.EnumValue;
 import lombok.Getter;
 
 /**
- * 用户的系统角色，角色声明不等于已经完成接口权限控制
+ * 用户的系统角色
  */
 @Getter
 public enum SystemRole {
 
     USER("USER"),
+    ORGANIZER("ORGANIZER"),
     ADMIN("ADMIN");
 
     @EnumValue

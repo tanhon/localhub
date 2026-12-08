@@ -151,7 +151,13 @@ public class SecurityConfiguration {
                                 "/api/auth/logout"
                         ).authenticated()
 
-                        // 要求管理员角色，普通登录用户不能访问
+                        // 活动与场次管理允许主办方与管理员访问，主办方的资源归属由 Service 层按 creatorId 强制隔离
+                        .requestMatchers(
+                                "/api/admin/activities",
+                                "/api/admin/activities/**"
+                        ).hasAnyRole("ADMIN", "ORGANIZER")
+
+                        // 其余管理端接口严格要求系统管理员角色，普通用户和主办方均不可访问
                         .requestMatchers(
                                 "/api/admin/**"
                         ).hasRole("ADMIN")

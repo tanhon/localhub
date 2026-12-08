@@ -13,6 +13,8 @@ import com.localhub.common.response.PageResponse;
 import com.localhub.reservation.controller.ReservationController;
 import com.localhub.reservation.dto.ReservationQuery;
 import com.localhub.reservation.service.ReservationService;
+import com.localhub.user.controller.AdminUserController;
+import com.localhub.user.service.AdminUserService;
 import com.localhub.venue.controller.AdminVenueController;
 import com.localhub.venue.controller.VenueController;
 import com.localhub.venue.service.VenueService;
@@ -46,6 +48,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @WebMvcTest({AdminActivityCategoryController.class, AdminVenueController.class,
         AdminActivityController.class, AdminActivitySessionController.class,
+        AdminUserController.class,
         ActivityCategoryController.class, VenueController.class, ActivityController.class,
         ReservationController.class})
 class ManagementAuthorizationTest extends JwtMvcTestSupport {
@@ -66,6 +69,7 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
     @MockitoBean private VenueService venueService;
     @MockitoBean private ActivityService activityService;
     @MockitoBean private ActivitySessionService sessionService;
+    @MockitoBean private AdminUserService adminUserService;
     @MockitoBean private ReservationService reservationService;
 
     @ParameterizedTest(name = "未登录 {0}")
@@ -75,7 +79,7 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(401))
                 .andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
-        verifyNoInteractions(categoryService, venueService, activityService, sessionService, reservationService);
+        verifyNoInteractions(categoryService, venueService, activityService, sessionService, adminUserService, reservationService);
     }
 
     @ParameterizedTest(name = "USER {0}")
@@ -85,7 +89,29 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + signedTokenForTest(1L, List.of("USER")))
                         .header("X-User-Id", "10").header("X-Role", "ADMIN").param("role", "ADMIN"))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value(403));
-        verifyNoInteractions(categoryService, venueService, activityService, sessionService, reservationService);
+        verifyNoInteractions(categoryService, venueService, activityService, sessionService, adminUserService, reservationService);
+    }
+
+    @ParameterizedTest(name = "ORGANIZER 允许 {0}")
+    @MethodSource("organizerAllowedRoutes")
+    void management_shouldRouteOrganizerToOwnerScopedMethods(Route route) throws Exception {
+        mockMvc.perform(buildRequest(route)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + signedTokenForTest(25L, List.of("ORGANIZER"))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+
+        Object service = "activity".equals(route.service()) ? activityService : sessionService;
+        var calls = mockingDetails(service).getInvocations().stream().toList();
+        assertEquals(1, calls.size(), "主办方请求应进入预期的Service且只调用一次");
+        assertEquals(route.serviceMethod(), calls.getFirst().getMethod().getName());
+    }
+
+    @ParameterizedTest(name = "ORGANIZER 拒绝 {0}")
+    @MethodSource("adminOnlyRoutes")
+    void management_shouldRejectOrganizerOnAdminOnlyEndpoints(Route route) throws Exception {
+        mockMvc.perform(buildRequest(route)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + signedTokenForTest(25L, List.of("ORGANIZER"))))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value(403));
+        verifyNoInteractions(categoryService, venueService, activityService, sessionService, adminUserService, reservationService);
     }
 
     @ParameterizedTest(name = "ADMIN {0}")
@@ -102,6 +128,7 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
             case "venue" -> venueService;
             case "activity" -> activityService;
             case "session" -> sessionService;
+            case "user" -> adminUserService;
             default -> throw new IllegalArgumentException("测试路径的Service配置错误");
         };
         var calls = mockingDetails(service).getInvocations().stream().toList();
@@ -116,7 +143,7 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
         mockMvc.perform(request(HttpMethod.valueOf(method), path)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + signedTokenForTest(10L, null)))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value(403));
-        verifyNoInteractions(categoryService, venueService, activityService, sessionService, reservationService);
+        verifyNoInteractions(categoryService, venueService, activityService, sessionService, adminUserService, reservationService);
     }
 
     @ParameterizedTest
@@ -152,8 +179,7 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
         return request;
     }
 
-    /** 测试清单与当前四组管理Controller的实际方法逐一对应 */
-    static Stream<Route> managementRoutes() {
+    static Stream<Route> adminOnlyRoutes() {
         return Stream.of(
                 new Route("POST", "/api/admin/categories", CATEGORY, "category", "createCategory"),
                 new Route("GET", "/api/admin/categories", null, "category", "listCategoriesForAdmin"),
@@ -165,18 +191,46 @@ class ManagementAuthorizationTest extends JwtMvcTestSupport {
                 new Route("GET", "/api/admin/venues/8", null, "venue", "getVenueById"),
                 new Route("PUT", "/api/admin/venues/8", VENUE, "venue", "updateVenue"),
                 new Route("DELETE", "/api/admin/venues/8", null, "venue", "disableVenue"),
+                new Route("GET", "/api/admin/users", null, "user", "listUsers"),
+                new Route("PATCH", "/api/admin/users/2/role", "{\"role\":\"ORGANIZER\"}", "user", "updateUserRole")
+        );
+    }
+
+    static Stream<Route> organizerAllowedRoutes() {
+        return Stream.of(
                 new Route("POST", "/api/admin/activities", ACTIVITY, "activity", "createDraft"),
                 new Route("GET", "/api/admin/activities", null, "activity", "listActivitiesForAdmin"),
-                new Route("GET", "/api/admin/activities/10", null, "activity", "getActivityForAdmin"),
-                new Route("PATCH", "/api/admin/activities/10", "{\"title\":\"修改后的活动\"}", "activity", "updateActivity"),
-                new Route("DELETE", "/api/admin/activities/10", null, "activity", "deleteDraft"),
-                new Route("POST", "/api/admin/activities/10/publish", null, "activity", "publishActivity"),
-                new Route("POST", "/api/admin/activities/10/cancel", null, "activity", "cancelActivity"),
-                new Route("POST", "/api/admin/activities/10/sessions", SESSION, "session", "createSession"),
-                new Route("GET", "/api/admin/activities/10/sessions", null, "session", "listSessionsForAdmin"),
-                new Route("PUT", "/api/admin/activities/10/sessions/100", SESSION, "session", "updateSession"),
-                new Route("DELETE", "/api/admin/activities/10/sessions/100", null, "session", "deleteDraftSession"),
-                new Route("POST", "/api/admin/activities/10/sessions/100/cancel", null, "session", "cancelSession")
+                new Route("GET", "/api/admin/activities/10", null, "activity", "getActivityForOwner"),
+                new Route("PATCH", "/api/admin/activities/10", "{\"title\":\"修改后的活动\"}", "activity", "updateActivityForOwner"),
+                new Route("DELETE", "/api/admin/activities/10", null, "activity", "deleteDraftForOwner"),
+                new Route("POST", "/api/admin/activities/10/publish", null, "activity", "publishActivityForOwner"),
+                new Route("POST", "/api/admin/activities/10/cancel", null, "activity", "cancelActivityForOwner"),
+                new Route("POST", "/api/admin/activities/10/sessions", SESSION, "session", "createSessionForOwner"),
+                new Route("GET", "/api/admin/activities/10/sessions", null, "session", "listSessionsForOwner"),
+                new Route("PUT", "/api/admin/activities/10/sessions/100", SESSION, "session", "updateSessionForOwner"),
+                new Route("DELETE", "/api/admin/activities/10/sessions/100", null, "session", "deleteDraftSessionForOwner"),
+                new Route("POST", "/api/admin/activities/10/sessions/100/cancel", null, "session", "cancelSessionForOwner")
+        );
+    }
+
+    /** 测试清单与当前五组管理Controller的实际方法逐一对应 */
+    static Stream<Route> managementRoutes() {
+        return Stream.concat(
+                adminOnlyRoutes(),
+                Stream.of(
+                        new Route("POST", "/api/admin/activities", ACTIVITY, "activity", "createDraft"),
+                        new Route("GET", "/api/admin/activities", null, "activity", "listActivitiesForAdmin"),
+                        new Route("GET", "/api/admin/activities/10", null, "activity", "getActivityForAdmin"),
+                        new Route("PATCH", "/api/admin/activities/10", "{\"title\":\"修改后的活动\"}", "activity", "updateActivity"),
+                        new Route("DELETE", "/api/admin/activities/10", null, "activity", "deleteDraft"),
+                        new Route("POST", "/api/admin/activities/10/publish", null, "activity", "publishActivity"),
+                        new Route("POST", "/api/admin/activities/10/cancel", null, "activity", "cancelActivity"),
+                        new Route("POST", "/api/admin/activities/10/sessions", SESSION, "session", "createSession"),
+                        new Route("GET", "/api/admin/activities/10/sessions", null, "session", "listSessionsForAdmin"),
+                        new Route("PUT", "/api/admin/activities/10/sessions/100", SESSION, "session", "updateSession"),
+                        new Route("DELETE", "/api/admin/activities/10/sessions/100", null, "session", "deleteDraftSession"),
+                        new Route("POST", "/api/admin/activities/10/sessions/100/cancel", null, "session", "cancelSession")
+                )
         );
     }
 

@@ -14,6 +14,7 @@
         <result column="status" property="status"/>
         <result column="reserved_at" property="reservedAt"/>
         <result column="cancelled_at" property="cancelledAt"/>
+        <result column="hot_mode" property="hotMode"/>
     </resultMap>
 
     <!-- 总数和列表共用同一筛选条件，用户ID必须在SQL层限制，状态为空时不过滤状态 -->
@@ -44,7 +45,13 @@
             s.end_time,
             ro.status,
             ro.reserved_at,
-            ro.cancelled_at
+            ro.cancelled_at,
+            CASE
+                WHEN h.phase IS NOT NULL
+                    AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                THEN 1
+                ELSE 0
+            END AS hot_mode
         FROM reservation_order ro
         LEFT JOIN activity_session s
             ON s.id = ro.session_id
@@ -52,6 +59,8 @@
             ON a.id = s.activity_id
         LEFT JOIN venue v
             ON v.id = a.venue_id
+        LEFT JOIN hot_session_control h
+            ON h.session_id = ro.session_id
         <include refid="ownedReservationConditions"/>
         ORDER BY ro.reserved_at DESC, ro.id DESC
         LIMIT #{offset}, #{query.pageSize}

@@ -285,13 +285,31 @@ public class ActivityServiceImpl implements ActivityService {
         return toResponse(requireActivity(id));
     }
 
+    @Override
+    public AdminActivityResponse getActivityForOwner(Long id, Long ownerId) {
+        Activity activity = requireActivity(id);
+        assertOwner(activity, ownerId);
+        return toResponse(activity);
+    }
+
     /**
      * {@inheritDoc}
      */
     @Override
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void deleteDraft(Long id) {
+        deleteDraftInternal(id, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void deleteDraftForOwner(Long id, Long ownerId) {
+        deleteDraftInternal(id, ownerId);
+    }
+
+    private void deleteDraftInternal(Long id, Long requiredCreatorId) {
         Activity activity = requireActivityForUpdate(id);
+        assertOwner(activity, requiredCreatorId);
         if (activity.getStatus() != ActivityStatus.DRAFT) {
             throw new BusinessException(
                     ErrorCode.CONFLICT,
@@ -352,6 +370,25 @@ public class ActivityServiceImpl implements ActivityService {
             UpdateActivityRequest request,
             Long operatorId
     ) {
+        return updateActivityInternal(id, request, operatorId, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivityResponse updateActivityForOwner(
+            Long id,
+            UpdateActivityRequest request,
+            Long ownerId
+    ) {
+        return updateActivityInternal(id, request, ownerId, ownerId);
+    }
+
+    private AdminActivityResponse updateActivityInternal(
+            Long id,
+            UpdateActivityRequest request,
+            Long operatorId,
+            Long requiredCreatorId
+    ) {
         // 场馆共享锁在活动锁之前取得，避免反向等待
         Venue targetVenue = null;
 
@@ -367,7 +404,6 @@ public class ActivityServiceImpl implements ActivityService {
         }
 
         Activity activity = activityMapper.selectByIdForUpdate(id);
-        activitySessionMapper.requireHotSessionsPaused(id);
 
         if (activity == null) {
             throw new BusinessException(
@@ -375,6 +411,8 @@ public class ActivityServiceImpl implements ActivityService {
                     "活动不存在"
             );
         }
+        assertOwner(activity, requiredCreatorId);
+        activitySessionMapper.requireHotSessionsPaused(id);
 
         validateActivityUpdate(
                 activity,
@@ -613,8 +651,19 @@ public class ActivityServiceImpl implements ActivityService {
     @Override
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public AdminActivityResponse publishActivity(Long id) {
+        return publishActivityInternal(id, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivityResponse publishActivityForOwner(Long id, Long ownerId) {
+        return publishActivityInternal(id, ownerId);
+    }
+
+    private AdminActivityResponse publishActivityInternal(Long id, Long requiredCreatorId) {
         // 这里用于定位场馆；READ_COMMITTED避免它固定后续资格检查的旧快照
         Activity hint = requireActivity(id);
+        assertOwner(hint, requiredCreatorId);
 
         validateDraftStatus(hint);
 
@@ -629,6 +678,7 @@ public class ActivityServiceImpl implements ActivityService {
 
         // 排他锁阻止场次增删及修改；不能把初读 hint 当成正式发布依据
         Activity activity = requireActivityForUpdate(id);
+        assertOwner(activity, requiredCreatorId);
 
         if (!Objects.equals(
                 activity.getVenueId(),
@@ -683,8 +733,19 @@ public class ActivityServiceImpl implements ActivityService {
     @Override
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public AdminActivityResponse cancelActivity(Long id) {
+        return cancelActivityInternal(id, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivityResponse cancelActivityForOwner(Long id, Long ownerId) {
+        return cancelActivityInternal(id, ownerId);
+    }
+
+    private AdminActivityResponse cancelActivityInternal(Long id, Long requiredCreatorId) {
         // 排他锁与所有单场次、参与资格操作互斥，不需要预锁全部场次
         Activity activity = requireActivityForUpdate(id);
+        assertOwner(activity, requiredCreatorId);
         validateCancellableActivity(activity);
         activitySessionMapper.requireHotSessionsPaused(id);
 
@@ -821,6 +882,16 @@ public class ActivityServiceImpl implements ActivityService {
             );
         }
         return activity;
+    }
+
+    private void assertOwner(Activity activity, Long requiredCreatorId) {
+        if (requiredCreatorId != null
+                && !Objects.equals(activity.getCreatorId(), requiredCreatorId)) {
+            throw new BusinessException(
+                    ErrorCode.FORBIDDEN,
+                    "只能管理自己创建的活动"
+            );
+        }
     }
 
     /**
@@ -1133,7 +1204,9 @@ public class ActivityServiceImpl implements ActivityService {
                 beginTime,
                 endTimeExclusive,
                 query.pageNum(),
-                query.pageSize()
+                query.pageSize(),
+                Boolean.TRUE.equals(query.hotOnly()),
+                query.sort()
         );
     }
 
@@ -1157,7 +1230,8 @@ public class ActivityServiceImpl implements ActivityService {
                 row.getCity(),
                 row.getDistrict(),
                 row.getAddress(),
-                row.getNextSessionStartTime()
+                row.getNextSessionStartTime(),
+                row.isHasHotSession()
         );
     }
 
@@ -1209,7 +1283,9 @@ public class ActivityServiceImpl implements ActivityService {
                 session.bookingEndTime(),
                 session.locationDetail(),
                 session.capacity(),
-                session.remainingCapacity()
+                session.remainingCapacity(),
+                session.hotMode(),
+                session.hotPaused()
         );
     }
 

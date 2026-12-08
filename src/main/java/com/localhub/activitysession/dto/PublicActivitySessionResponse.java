@@ -22,6 +22,20 @@ public record PublicActivitySessionResponse(
         LocalDateTime bookingEndTime,
         String locationDetail,
         Integer capacity,
-        Integer remainingCapacity
+        Integer remainingCapacity,
+        boolean hotMode,
+        boolean hotPaused
 ) {
+    public PublicActivitySessionResponse(
+            Long id,
+            LocalDateTime startTime,
+            LocalDateTime endTime,
+            LocalDateTime bookingStartTime,
+            LocalDateTime bookingEndTime,
+            String locationDetail,
+            Integer capacity,
+            Integer remainingCapacity
+    ) {
+        this(id, startTime, endTime, bookingStartTime, bookingEndTime, locationDetail, capacity, remainingCapacity, false, false);
+    }
 }

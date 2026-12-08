@@ -20,7 +20,7 @@ class RegistrationRulesTest {
     }
 
     static Stream<String> acceptedPasswords() {
-        return Stream.of("a".repeat(15), "Z".repeat(72), "123456789012345", "Abc!@#$%^&*._-2026");
+        return Stream.of("Abcdef12", "Aa1" + "z".repeat(69), "Ab123456", "Abc!@#$%^&*._-2026");
     }
 
     @ParameterizedTest
@@ -32,7 +32,8 @@ class RegistrationRulesTest {
     }
 
     static Stream<String> rejectedPasswords() {
-        return Stream.of(null, "", " ", "a".repeat(14), "a".repeat(73),
+        return Stream.of(null, "", " ", "a".repeat(7), "a".repeat(73),
+                "abcdefgh", "ABCDEFGH", "12345678", "abcdef12", "ABCDEF12", "Abcdefgh", "Abcdef!@",
                 " Example-Password2026!", "Example-Password2026! ", "Example Password2026!",
                 "Example\tPassword2026!", "Example\nPassword2026!", "Example\rPassword2026!",
                 "Example\u3000Password2026!", "Example\u00a0Password2026!", "Example\u0000Password2026!",

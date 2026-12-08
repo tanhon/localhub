@@ -30,6 +30,23 @@ public record PublicActivityListItemResponse(
         String city,
         String district,
         String address,
-        LocalDateTime nextSessionStartTime
+        LocalDateTime nextSessionStartTime,
+        boolean hasHotSession
 ) {
+    public PublicActivityListItemResponse(
+            Long id,
+            String title,
+            String summary,
+            String coverUrl,
+            Long categoryId,
+            String categoryName,
+            Long venueId,
+            String venueName,
+            String city,
+            String district,
+            String address,
+            LocalDateTime nextSessionStartTime
+    ) {
+        this(id, title, summary, coverUrl, categoryId, categoryName, venueId, venueName, city, district, address, nextSessionStartTime, false);
+    }
 }

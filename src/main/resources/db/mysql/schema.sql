@@ -13,7 +13,7 @@ create table if not exists app_user
     avatar_url    VARCHAR(500) NULL COMMENT '头像地址',
 
     system_role   VARCHAR(20)  NOT NULL DEFAULT 'USER'
-        COMMENT '系统角色：USER普通用户，ADMIN系统管理员',
+        COMMENT '系统角色：USER普通用户，ORGANIZER活动主办方，ADMIN系统管理员',
 
     status        VARCHAR(20)  NOT NULL DEFAULT 'ENABLED'
         COMMENT '账号状态：ENABLED正常，DISABLED禁用',
@@ -34,7 +34,7 @@ create table if not exists app_user
         UNIQUE (display_name),
 
     CONSTRAINT chk_app_user_role
-        CHECK (system_role IN ('USER', 'ADMIN')),
+        CHECK (system_role IN ('USER', 'ORGANIZER', 'ADMIN')),
 
     CONSTRAINT chk_app_user_status
         CHECK (status IN ('ENABLED', 'DISABLED'))

@@ -10,5 +10,7 @@ public record AdminWaitlistFailureResponse(
         String failureCode,
         String exceptionType,
         String brokerReason,
-        LocalDateTime deadLetteredAt
+        LocalDateTime deadLetteredAt,
+        String eventStatus,
+        String publishStatus
 ) { }

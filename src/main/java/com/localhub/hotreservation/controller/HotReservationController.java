@@ -27,7 +27,9 @@ public class HotReservationController {
         this.service = service;
     }
 
-    /** 从 JWT 提取用户和认证版本。发布确认返回 202，结果待核实返回 503，已知终态返回 200。 */
+    /**
+     * 从 JWT 提取用户和认证版本
+     */
     @PostMapping("/api/hot-sessions/{sessionId}/commands")
     public ResponseEntity<ApiResponse<HotCommandResponse>> submit(
             @AuthenticationPrincipal Jwt jwt,
@@ -51,7 +53,9 @@ public class HotReservationController {
         return ResponseEntity.status(status).body(body);
     }
 
-    /** 按场次和原申请号查询本人结果。用户身份取自 JWT。 */
+    /**
+     * 按场次和原申请号查询本人结果
+     */
     @GetMapping("/api/hot-sessions/{sessionId}/commands/{requestId}")
     public ApiResponse<HotCommandResponse> query(
             @AuthenticationPrincipal Jwt jwt,

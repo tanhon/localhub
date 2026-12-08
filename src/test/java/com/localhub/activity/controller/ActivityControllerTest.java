@@ -54,7 +54,8 @@ class ActivityControllerTest {
                 "成都",
                 "锦江区",
                 "红星路三段88号",
-                LocalDateTime.of(2026, 9, 2, 19, 30)
+                LocalDateTime.of(2026, 9, 2, 19, 30),
+                true
         );
         when(activityService.listPublishedActivities(any(PublicActivityQuery.class)))
                 .thenReturn(PageResponse.of(13, 1, 12, List.of(item)));
@@ -67,7 +68,9 @@ class ActivityControllerTest {
                         .param("beginDate", "2026-09-01")
                         .param("endDate", "2026-09-03")
                         .param("pageNum", "1")
-                        .param("pageSize", "12"))
+                        .param("pageSize", "12")
+                        .param("hotOnly", "true")
+                        .param("sort", "TIME"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.total").value(13))
@@ -76,7 +79,8 @@ class ActivityControllerTest {
                 .andExpect(jsonPath("$.data.records[0].title").value("城市夏日音乐节"))
                 .andExpect(jsonPath("$.data.records[0].categoryName").value("音乐"))
                 .andExpect(jsonPath("$.data.records[0].venueName").value("锦江青年剧场"))
-                .andExpect(jsonPath("$.data.records[0].city").value("成都"));
+                .andExpect(jsonPath("$.data.records[0].city").value("成都"))
+                .andExpect(jsonPath("$.data.records[0].hasHotSession").value(true));
 
         ArgumentCaptor<PublicActivityQuery> captor =
                 ArgumentCaptor.forClass(PublicActivityQuery.class);
@@ -90,7 +94,9 @@ class ActivityControllerTest {
                 () -> assertEquals(LocalDate.of(2026, 9, 1), query.beginDate()),
                 () -> assertEquals(LocalDate.of(2026, 9, 3), query.endDate()),
                 () -> assertEquals(1, query.pageNum()),
-                () -> assertEquals(12, query.pageSize())
+                () -> assertEquals(12, query.pageSize()),
+                () -> assertEquals(Boolean.TRUE, query.hotOnly()),
+                () -> assertEquals(com.localhub.activity.dto.PublicActivitySort.TIME, query.sort())
         );
     }
 
@@ -110,7 +116,9 @@ class ActivityControllerTest {
         verify(activityService).listPublishedActivities(captor.capture());
         assertAll(
                 () -> assertEquals(1, captor.getValue().pageNum()),
-                () -> assertEquals(12, captor.getValue().pageSize())
+                () -> assertEquals(12, captor.getValue().pageSize()),
+                () -> assertEquals(Boolean.FALSE, captor.getValue().hotOnly()),
+                () -> assertEquals(com.localhub.activity.dto.PublicActivitySort.HOT_FIRST, captor.getValue().sort())
         );
     }
 

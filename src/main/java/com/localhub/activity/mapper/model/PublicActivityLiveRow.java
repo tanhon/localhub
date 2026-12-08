@@ -14,6 +14,8 @@ public record PublicActivityLiveRow(
         LocalDateTime bookingEndTime,
         String locationDetail,
         Integer capacity,
-        Integer remainingCapacity
+        Integer remainingCapacity,
+        boolean hotMode,
+        boolean hotPaused
 ) {
 }

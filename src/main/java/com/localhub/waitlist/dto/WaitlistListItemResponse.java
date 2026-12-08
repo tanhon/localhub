@@ -25,5 +25,17 @@ public record WaitlistListItemResponse(
         String venueName, LocalDateTime startTime, LocalDateTime endTime,
         WaitlistStatus status, LocalDateTime joinedAt, LocalDateTime processedAt,
         Long reservationOrderId, String failureReason,
-        String statusHint
-) {}
+        String statusHint,
+        boolean hotMode
+) {
+    public WaitlistListItemResponse(
+            Long id, Long sessionId, Long activityId, String activityTitle,
+            String venueName, LocalDateTime startTime, LocalDateTime endTime,
+            WaitlistStatus status, LocalDateTime joinedAt, LocalDateTime processedAt,
+            Long reservationOrderId, String failureReason,
+            String statusHint
+    ) {
+        this(id, sessionId, activityId, activityTitle, venueName, startTime, endTime,
+                status, joinedAt, processedAt, reservationOrderId, failureReason, statusHint, false);
+    }
+}

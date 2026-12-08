@@ -66,7 +66,17 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
      */
     @Override
     public List<AdminActivitySessionResponse> listSessionsForAdmin(Long activityId) {
-        requireActivity(activityId);
+        return listSessionsInternal(activityId, null);
+    }
+
+    @Override
+    public List<AdminActivitySessionResponse> listSessionsForOwner(Long activityId, Long ownerId) {
+        return listSessionsInternal(activityId, ownerId);
+    }
+
+    private List<AdminActivitySessionResponse> listSessionsInternal(Long activityId, Long requiredCreatorId) {
+        Activity activity = requireActivity(activityId);
+        assertOwner(activity, requiredCreatorId);
 
         return activitySessionMapper.selectList(
                         Wrappers.<ActivitySession>lambdaQuery()
@@ -93,8 +103,27 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
             Long activityId,
             CreateActivitySessionRequest request
     ) {
+        return createSessionInternal(activityId, request, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivitySessionResponse createSessionForOwner(
+            Long activityId,
+            CreateActivitySessionRequest request,
+            Long ownerId
+    ) {
+        return createSessionInternal(activityId, request, ownerId);
+    }
+
+    private AdminActivitySessionResponse createSessionInternal(
+            Long activityId,
+            CreateActivitySessionRequest request,
+            Long requiredCreatorId
+    ) {
         // 共享锁保护活动状态，即使尚无场次也不依赖间隙锁
         Activity activity = requireActivityForShare(activityId);
+        assertOwner(activity, requiredCreatorId);
 
         if (activity.getStatus() == ActivityStatus.CANCELLED) {
             throw new BusinessException(
@@ -149,7 +178,26 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
             Long activityId,
             Long sessionId
     ) {
+        deleteDraftSessionInternal(activityId, sessionId, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void deleteDraftSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            Long ownerId
+    ) {
+        deleteDraftSessionInternal(activityId, sessionId, ownerId);
+    }
+
+    private void deleteDraftSessionInternal(
+            Long activityId,
+            Long sessionId,
+            Long requiredCreatorId
+    ) {
         Activity activity = requireActivityForShare(activityId);
+        assertOwner(activity, requiredCreatorId);
         activitySessionMapper.selectByIdForUpdate(
                 activityId,
                 sessionId
@@ -207,8 +255,27 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
             Long activityId,
             Long sessionId
     ) {
+        return cancelSessionInternal(activityId, sessionId, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivitySessionResponse cancelSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            Long ownerId
+    ) {
+        return cancelSessionInternal(activityId, sessionId, ownerId);
+    }
+
+    private AdminActivitySessionResponse cancelSessionInternal(
+            Long activityId,
+            Long sessionId,
+            Long requiredCreatorId
+    ) {
         // 活动共享锁保护父活动状态，再锁当前场次
         Activity activity = requireActivityForShare(activityId);
+        assertOwner(activity, requiredCreatorId);
         ActivitySession lockedSession = requireSessionForUpdate(
                 activityId,
                 sessionId
@@ -316,8 +383,30 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
             UpdateActivitySessionRequest request,
             Long operatorId
     ) {
+        return updateSessionInternal(activityId, sessionId, request, operatorId, null);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public AdminActivitySessionResponse updateSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            UpdateActivitySessionRequest request,
+            Long ownerId
+    ) {
+        return updateSessionInternal(activityId, sessionId, request, ownerId, ownerId);
+    }
+
+    private AdminActivitySessionResponse updateSessionInternal(
+            Long activityId,
+            Long sessionId,
+            UpdateActivitySessionRequest request,
+            Long operatorId,
+            Long requiredCreatorId
+    ) {
         // 共享活动锁允许不同场次并行，但会阻止活动整体变更
         Activity activity = requireActivityForShare(activityId);
+        assertOwner(activity, requiredCreatorId);
 
         ActivitySession session = requireSessionForUpdate(
                 activityId,
@@ -550,6 +639,16 @@ public class ActivitySessionServiceImpl implements ActivitySessionService {
             );
         }
         return activity;
+    }
+
+    private void assertOwner(Activity activity, Long requiredCreatorId) {
+        if (requiredCreatorId != null
+                && !Objects.equals(activity.getCreatorId(), requiredCreatorId)) {
+            throw new BusinessException(
+                    ErrorCode.FORBIDDEN,
+                    "只能管理自己创建的活动"
+            );
+        }
     }
 
     /**

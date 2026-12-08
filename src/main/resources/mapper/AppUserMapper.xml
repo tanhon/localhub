@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.localhub.user.mapper.AppUserMapper">
+
+    <sql id="adminUserConditions">
+        <where>
+            <if test="query.keyword != null">
+                AND (
+                    email LIKE CONCAT('%', #{query.keyword}, '%')
+                    OR display_name LIKE CONCAT('%', #{query.keyword}, '%')
+                )
+            </if>
+            <if test="query.role != null">
+                AND system_role = #{query.role}
+            </if>
+        </where>
+    </sql>
+
+    <select id="countForAdmin" resultType="long">
+        SELECT COUNT(*)
+        FROM app_user
+        <include refid="adminUserConditions"/>
+    </select>
+
+    <select id="selectPageForAdmin" resultType="com.localhub.user.domain.AppUser">
+        SELECT
+            id,
+            email,
+            display_name,
+            avatar_url,
+            auth_version,
+            system_role,
+            status,
+            created_at,
+            updated_at
+        FROM app_user
+        <include refid="adminUserConditions"/>
+        ORDER BY id DESC
+        LIMIT #{offset}, #{query.pageSize}
+    </select>
+
+</mapper>

@@ -361,7 +361,7 @@ class ActivityServiceImplTest {
         when(activityMapper.selectPublishedLiveById(100L, FIXED_NOW_MILLIS)).thenReturn(List.of(new PublicActivityLiveRow(
                 "version", session.getId(), session.getStartTime(), session.getEndTime(),
                 session.getBookingStartTime(), session.getBookingEndTime(), session.getLocationDetail(),
-                session.getCapacity(), session.getRemainingCapacity())));
+                session.getCapacity(), session.getRemainingCapacity(), true, false)));
 
         PublicActivityDetailResponse response =
                 activityService.getPublishedActivityDetail(100L);
@@ -436,7 +436,9 @@ class ActivityServiceImplTest {
                 () -> assertEquals(
                         80,
                         response.sessions().getFirst().remainingCapacity()
-                )
+                ),
+                () -> assertEquals(true, response.sessions().getFirst().hotMode()),
+                () -> assertEquals(false, response.sessions().getFirst().hotPaused())
         );
         verify(activityMapper).selectPublishedDetailById(100L);
         verify(activityMapper).selectPublishedLiveById(100L, FIXED_NOW_MILLIS);
@@ -448,7 +450,7 @@ class ActivityServiceImplTest {
         when(activityMapper.selectPublishedDetailById(100L))
                 .thenReturn(publicActivityDetailRow());
         when(activityMapper.selectPublishedLiveById(100L, FIXED_NOW_MILLIS)).thenReturn(List.of(
-                new PublicActivityLiveRow("version", null, null, null, null, null, null, null, null)));
+                new PublicActivityLiveRow("version", null, null, null, null, null, null, null, null, false, false)));
 
         PublicActivityDetailResponse response =
                 activityService.getPublishedActivityDetail(100L);

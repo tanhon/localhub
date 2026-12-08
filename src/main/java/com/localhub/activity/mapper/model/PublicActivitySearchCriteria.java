@@ -1,5 +1,7 @@
 package com.localhub.activity.mapper.model;
 
+import com.localhub.activity.dto.PublicActivitySort;
+
 import java.time.LocalDateTime;
 
 /**
@@ -13,6 +15,8 @@ import java.time.LocalDateTime;
  * @param endTimeExclusive 场次开始时间上限，不包含该时间点
  * @param pageNum 页码
  * @param pageSize 每页数量
+ * @param hotOnly 是否仅筛选包含活跃热点场次的活动
+ * @param sort 列表排序方式
  */
 public record PublicActivitySearchCriteria(
         String keyword,
@@ -22,8 +26,27 @@ public record PublicActivitySearchCriteria(
         LocalDateTime beginTime,
         LocalDateTime endTimeExclusive,
         int pageNum,
-        int pageSize
+        int pageSize,
+        boolean hotOnly,
+        PublicActivitySort sort
 ) {
+
+    public PublicActivitySearchCriteria {
+        sort = sort == null ? PublicActivitySort.HOT_FIRST : sort;
+    }
+
+    public PublicActivitySearchCriteria(
+            String keyword,
+            Long categoryId,
+            String city,
+            String district,
+            LocalDateTime beginTime,
+            LocalDateTime endTimeExclusive,
+            int pageNum,
+            int pageSize
+    ) {
+        this(keyword, categoryId, city, district, beginTime, endTimeExclusive, pageNum, pageSize, false, PublicActivitySort.HOT_FIRST);
+    }
 
     /**
      * 计算当前页在数据库查询中的偏移量

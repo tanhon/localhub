@@ -23,4 +23,5 @@ public class WaitlistListRow {
     private LocalDateTime processedAt;
     private Long reservationOrderId;
     private String failureReason;
+    private boolean hotMode;
 }

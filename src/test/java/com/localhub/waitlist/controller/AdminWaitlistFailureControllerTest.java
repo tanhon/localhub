@@ -45,7 +45,7 @@ class AdminWaitlistFailureControllerTest extends JwtMvcTestSupport {
         var query = new AdminWaitlistFailureQuery(eventId, 1, 10);
         var failure = new AdminWaitlistFailureResponse("key", eventId.toString(), "localhub.waitlist.allocate.1",
                 "SESSION_MISMATCH", "InvalidWaitlistAllocationMessageException", "rejected",
-                LocalDateTime.of(2026, 11, 9, 9, 0));
+                LocalDateTime.of(2026, 11, 9, 9, 0), "DONE", "CONFIRMED");
         when(failures.listArchived(query)).thenReturn(PageResponse.of(1, 1, 10, List.of(failure)));
 
         mockMvc.perform(authenticatedGet(PATH).param("eventId", eventId.toString()).param("pageSize", "10"))
@@ -54,6 +54,8 @@ class AdminWaitlistFailureControllerTest extends JwtMvcTestSupport {
                 .andExpect(jsonPath("$.data.records[0].eventId").value(eventId.toString()))
                 .andExpect(jsonPath("$.data.records[0].failureCode").value("SESSION_MISMATCH"))
                 .andExpect(jsonPath("$.data.records[0].brokerReason").value("rejected"))
+                .andExpect(jsonPath("$.data.records[0].eventStatus").value("DONE"))
+                .andExpect(jsonPath("$.data.records[0].publishStatus").value("CONFIRMED"))
                 .andExpect(jsonPath("$.data.records[0].payload").doesNotExist());
     }
 

@@ -2,6 +2,7 @@ package com.localhub.hotreservation.controller;
 
 import com.localhub.common.response.ApiResponse;
 import com.localhub.hotreservation.domain.HotState;
+import com.localhub.hotreservation.dto.AdminHotSessionSummary;
 import com.localhub.hotreservation.dto.HotCommandRequest;
 import com.localhub.hotreservation.dto.HotPublishBacklog;
 import com.localhub.hotreservation.service.HotSessionDiagnosticsService;
@@ -30,6 +31,12 @@ public class AdminHotSessionController {
     @GetMapping("/api/admin/hot-sessions")
     public ApiResponse<List<Long>> listHotspots() {
         return ApiResponse.success(lifecycle.hotspotSessionIds());
+    }
+
+    /** 列出活跃及过渡中的热点场次摘要，包含活动标题、场次时间与当前状态。 */
+    @GetMapping("/api/admin/hot-sessions/summaries")
+    public ApiResponse<List<AdminHotSessionSummary>> listHotspotSummaries() {
+        return ApiResponse.success(diagnostics.listHotSessionSummaries());
     }
 
     /** 登记热点场次并返回当前阶段，由定时预热继续准备资源。 */

@@ -116,7 +116,8 @@ public class ReservationServiceImpl implements ReservationService {
                         row.getEndTime(),
                         row.getStatus(),
                         row.getReservedAt(),
-                        row.getCancelledAt()
+                        row.getCancelledAt(),
+                        row.isHotMode()
                 ))
                 .toList();
         return PageResponse.of(

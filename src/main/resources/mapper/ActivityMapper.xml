@@ -64,6 +64,7 @@
         <result column="district" property="district"/>
         <result column="address" property="address"/>
         <result column="next_session_start_time" property="nextSessionStartTime"/>
+        <result column="has_hot_session" property="hasHotSession"/>
     </resultMap>
 
     <resultMap id="publicActivityDetailRowMap"
@@ -138,6 +139,10 @@
             <if test="criteria.endTimeExclusive != null">
                 AND s.start_time &lt; #{criteria.endTimeExclusive}
             </if>
+            <if test="criteria.hotOnly">
+                AND h.phase IS NOT NULL
+                AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+            </if>
         </where>
     </sql>
 
@@ -181,6 +186,8 @@
             ON v.id = a.venue_id
         INNER JOIN activity_session s
             ON s.activity_id = a.id
+        LEFT JOIN hot_session_control h
+            ON h.session_id = s.id
         <include refid="publicActivityConditions"/>
     </select>
 
@@ -197,7 +204,15 @@
             v.city,
             v.district,
             v.address,
-            MIN(s.start_time) AS next_session_start_time
+            MIN(s.start_time) AS next_session_start_time,
+            MAX(
+                CASE
+                    WHEN h.phase IS NOT NULL
+                        AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                    THEN 1
+                    ELSE 0
+                END
+            ) AS has_hot_session
         FROM activity a
         INNER JOIN activity_category c
             ON c.id = a.category_id
@@ -205,9 +220,18 @@
             ON v.id = a.venue_id
         INNER JOIN activity_session s
             ON s.activity_id = a.id
+        LEFT JOIN hot_session_control h
+            ON h.session_id = s.id
         <include refid="publicActivityConditions"/>
         GROUP BY a.id, a.title, a.summary, a.cover_url, a.category_id, c.name, a.venue_id, v.name, v.city, v.district, v.address
-        ORDER BY next_session_start_time ASC, a.id ASC
+        <choose>
+            <when test="criteria.sort != null and criteria.sort.name() == 'TIME'">
+                ORDER BY next_session_start_time ASC, a.id ASC
+            </when>
+            <otherwise>
+                ORDER BY has_hot_session DESC, next_session_start_time ASC, a.id ASC
+            </otherwise>
+        </choose>
         LIMIT #{offset}, #{criteria.pageSize}
     </select>
 
@@ -238,11 +262,25 @@
             s.booking_end_time AS bookingEndTime,
             s.location_detail AS locationDetail,
             s.capacity,
-            s.remaining_capacity AS remainingCapacity
+            s.remaining_capacity AS remainingCapacity,
+            CASE
+                WHEN h.phase IS NOT NULL
+                    AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                THEN 1
+                ELSE 0
+            END AS hotMode,
+            CASE
+                WHEN h.phase IS NOT NULL
+                    AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED', 'READY')
+                THEN 1
+                ELSE 0
+            END AS hotPaused
         <include refid="publicActivityDetailSource"/>
         LEFT JOIN activity_session s
             ON s.activity_id = a.id
             AND <include refid="publicVisibleSessionConditions"/>
+        LEFT JOIN hot_session_control h
+            ON h.session_id = s.id
         WHERE a.id = #{id}
             AND a.status = 'PUBLISHED'
         ORDER BY s.start_time, s.id

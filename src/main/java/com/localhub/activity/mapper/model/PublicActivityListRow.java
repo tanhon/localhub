@@ -24,4 +24,5 @@ public class PublicActivityListRow {
     private String district;
     private String address;
     private LocalDateTime nextSessionStartTime;
+    private boolean hasHotSession;
 }

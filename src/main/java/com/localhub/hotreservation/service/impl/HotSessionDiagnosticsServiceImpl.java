@@ -4,6 +4,7 @@ import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
 import com.localhub.hotreservation.domain.HotCommand;
 import com.localhub.hotreservation.domain.HotState;
+import com.localhub.hotreservation.dto.AdminHotSessionSummary;
 import com.localhub.hotreservation.dto.HotPublishBacklog;
 import com.localhub.hotreservation.mapper.HotReservationMapper;
 import com.localhub.hotreservation.messaging.HotCommandLog;
@@ -19,6 +20,7 @@ import org.springframework.stereotype.Service;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 
 /** 查询持久状态和处理进度，保留各数据源缺失时的诊断语义。 */
@@ -39,6 +41,11 @@ public class HotSessionDiagnosticsServiceImpl implements HotSessionDiagnosticsSe
         this.publishQueue = publishQueue;
         this.commandLog = commandLog;
         this.clock = clock;
+    }
+
+    @Override
+    public List<AdminHotSessionSummary> listHotSessionSummaries() {
+        return mapper.selectHotSessionSummaries();
     }
 
     /** 查找场次运行状态，尚无控制行时返回空。 */

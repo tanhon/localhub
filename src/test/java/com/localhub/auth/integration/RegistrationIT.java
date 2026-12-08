@@ -198,8 +198,11 @@ class RegistrationIT {
 
     static Stream<Arguments> invalidPasswords() {
         return Stream.of(
-                Arguments.of("short", "密码长度不能少于15个字符"),
-                Arguments.of("a".repeat(14), "密码长度不能少于15个字符"),
+                Arguments.of("short", "密码长度不能少于8个字符"),
+                Arguments.of("a".repeat(7), "密码长度不能少于8个字符"),
+                Arguments.of("abcdef12", "密码需包含大小写字母和数字"),
+                Arguments.of("ABCDEF12", "密码需包含大小写字母和数字"),
+                Arguments.of("Abcdefgh", "密码需包含大小写字母和数字"),
                 Arguments.of("a".repeat(73), "密码超出长度限制"),
                 Arguments.of("Example Password2026!", "密码不能含有非法字符"),
                 Arguments.of("Example/Password2026!", "密码不能含有非法字符"),

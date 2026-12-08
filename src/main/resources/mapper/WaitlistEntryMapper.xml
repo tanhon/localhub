@@ -16,6 +16,7 @@
         <result column="processed_at" property="processedAt"/>
         <result column="reservation_order_id" property="reservationOrderId"/>
         <result column="failure_reason" property="failureReason"/>
+        <result column="hot_mode" property="hotMode"/>
     </resultMap>
 
     <!-- 总数和列表共用同一筛选条件，不能只在前端过滤用户 -->
@@ -48,7 +49,13 @@
             w.joined_at,
             w.processed_at,
             w.reservation_order_id,
-            w.failure_reason
+            w.failure_reason,
+            CASE
+                WHEN h.phase IS NOT NULL
+                    AND h.phase NOT IN ('PENDING', 'DISABLED', 'RETIRED')
+                THEN 1
+                ELSE 0
+            END AS hot_mode
         FROM waitlist_entry w
         LEFT JOIN activity_session s
             ON s.id = w.session_id
@@ -56,6 +63,8 @@
             ON a.id = s.activity_id
         LEFT JOIN venue v
             ON v.id = a.venue_id
+        LEFT JOIN hot_session_control h
+            ON h.session_id = w.session_id
         <include refid="ownedWaitlistConditions"/>
         ORDER BY w.joined_at DESC, w.id DESC
         LIMIT #{offset}, #{query.pageSize}

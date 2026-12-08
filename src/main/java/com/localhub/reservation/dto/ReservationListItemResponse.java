@@ -20,5 +20,14 @@ import java.time.LocalDateTime;
 public record ReservationListItemResponse(
         Long id, Long sessionId, Long activityId, String activityTitle,
         String venueName, LocalDateTime startTime, LocalDateTime endTime,
-        ReservationStatus status, LocalDateTime reservedAt, LocalDateTime cancelledAt
-) {}
+        ReservationStatus status, LocalDateTime reservedAt, LocalDateTime cancelledAt,
+        boolean hotMode
+) {
+    public ReservationListItemResponse(
+            Long id, Long sessionId, Long activityId, String activityTitle,
+            String venueName, LocalDateTime startTime, LocalDateTime endTime,
+            ReservationStatus status, LocalDateTime reservedAt, LocalDateTime cancelledAt
+    ) {
+        this(id, sessionId, activityId, activityTitle, venueName, startTime, endTime, status, reservedAt, cancelledAt, false);
+    }
+}

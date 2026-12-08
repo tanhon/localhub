@@ -2,6 +2,7 @@ package com.localhub.hotreservation.mapper;
 
 import com.localhub.hotreservation.domain.HotResult;
 import com.localhub.hotreservation.domain.HotState;
+import com.localhub.hotreservation.dto.AdminHotSessionSummary;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -22,6 +23,9 @@ public interface HotReservationMapper {
 
     /** 按场次 ID 查询仍在持久热点名单上的场次，包含待预热场次。 */
     List<Long> selectHotspotSessionIds();
+
+    /** 查询全部活跃或排空过渡中的热点场次摘要（含活动标题与场次余量）。 */
+    List<AdminHotSessionSummary> selectHotSessionSummaries();
 
     /** 查询需要巡检的运转、排空和退役场次，并补入早于清理截止时间的停用场次。 */
     List<Long> selectMaintenanceSessionIds(@Param("retireBefore") LocalDateTime retireBefore);

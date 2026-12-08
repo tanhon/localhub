@@ -8,7 +8,7 @@ import com.localhub.common.exception.ErrorCode;
  */
 public final class RegistrationRules {
 
-    private static final int MIN_PASSWORD_CHARACTERS = 15;
+    private static final int MIN_PASSWORD_CHARACTERS = 8;
 
     private RegistrationRules() {
     }
@@ -53,6 +53,33 @@ public final class RegistrationRules {
             );
         }
 
+        if (!hasRequiredCharacterTypes(password)) {
+            throw new BusinessException(
+                    ErrorCode.BAD_REQUEST,
+                    "密码需包含大小写字母和数字"
+            );
+        }
+
+    }
+
+    private static boolean hasRequiredCharacterTypes(String password) {
+        boolean hasUpper = false;
+        boolean hasLower = false;
+        boolean hasDigit = false;
+        for (int i = 0; i < password.length(); i++) {
+            char ch = password.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') {
+                hasUpper = true;
+            } else if (ch >= 'a' && ch <= 'z') {
+                hasLower = true;
+            } else if (ch >= '0' && ch <= '9') {
+                hasDigit = true;
+            }
+            if (hasUpper && hasLower && hasDigit) {
+                return true;
+            }
+        }
+        return false;
     }
 
 

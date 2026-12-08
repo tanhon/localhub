@@ -8,6 +8,7 @@ import com.localhub.activity.dto.UpdateActivityRequest;
 import com.localhub.activity.service.ActivityService;
 import com.localhub.common.response.ApiResponse;
 import com.localhub.common.response.PageResponse;
+import com.localhub.user.domain.SystemRole;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -20,12 +21,14 @@ import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
+
 /**
- * 管理端活动接口，由安全过滤链统一检查ADMIN角色
+ * 活动创作与管理接口，允许 ADMIN 与 ORGANIZER 访问；
+ * ORGANIZER 仅可查看与操作自己创建的活动，ADMIN 可管理全平台活动。
  */
 @RestController
 @RequestMapping("/api/admin/activities")
@@ -66,8 +69,12 @@ public class AdminActivityController {
      */
     @GetMapping
     public ApiResponse<PageResponse<AdminActivityListItemResponse>> listActivities(
+            @AuthenticationPrincipal Jwt jwt,
             @Valid @ModelAttribute AdminActivityQuery query) {
-        return ApiResponse.success(activityService.listActivitiesForAdmin(query));
+        AdminActivityQuery effectiveQuery = isAdmin(jwt)
+                ? query
+                : query.withCreatorId(actorId(jwt));
+        return ApiResponse.success(activityService.listActivitiesForAdmin(effectiveQuery));
     }
 
     /**
@@ -78,8 +85,12 @@ public class AdminActivityController {
      */
     @GetMapping("/{id}")
     public ApiResponse<AdminActivityResponse> getActivity(
+            @AuthenticationPrincipal Jwt jwt,
             @Positive(message = "活动ID必须大于0") @PathVariable Long id) {
-        return ApiResponse.success(activityService.getActivityForAdmin(id));
+        if (isAdmin(jwt)) {
+            return ApiResponse.success(activityService.getActivityForAdmin(id));
+        }
+        return ApiResponse.success(activityService.getActivityForOwner(id, actorId(jwt)));
     }
 
     /**
@@ -90,8 +101,13 @@ public class AdminActivityController {
      */
     @DeleteMapping("/{id}")
     public ApiResponse<Void> deleteDraft(
+            @AuthenticationPrincipal Jwt jwt,
             @Positive(message = "活动ID必须大于0") @PathVariable Long id) {
-        activityService.deleteDraft(id);
+        if (isAdmin(jwt)) {
+            activityService.deleteDraft(id);
+        } else {
+            activityService.deleteDraftForOwner(id, actorId(jwt));
+        }
         return ApiResponse.success();
     }
 
@@ -100,7 +116,7 @@ public class AdminActivityController {
      *
      * @param id 活动ID
      * @param request 局部修改请求
-     * @param jwt 已认证的管理员身份，重要变更操作人不得取自请求体
+     * @param jwt 已认证的操作人身份，重要变更操作人不得取自请求体
      * @return 统一修改结果
      */
     @PatchMapping("/{id}")
@@ -109,11 +125,11 @@ public class AdminActivityController {
             @Positive(message = "活动ID必须大于0") @PathVariable Long id,
             @Valid @RequestBody UpdateActivityRequest request
     ) {
-        return ApiResponse.success(activityService.updateActivity(
-                id,
-                request,
-                Long.valueOf(jwt.getSubject())
-        ));
+        Long actorId = actorId(jwt);
+        if (isAdmin(jwt)) {
+            return ApiResponse.success(activityService.updateActivity(id, request, actorId));
+        }
+        return ApiResponse.success(activityService.updateActivityForOwner(id, request, actorId));
     }
 
     /**
@@ -124,8 +140,12 @@ public class AdminActivityController {
      */
     @PostMapping("/{id}/publish")
     public ApiResponse<AdminActivityResponse> publishActivity(
+            @AuthenticationPrincipal Jwt jwt,
             @Positive(message = "活动ID必须大于0") @PathVariable Long id) {
-        return ApiResponse.success(activityService.publishActivity(id));
+        if (isAdmin(jwt)) {
+            return ApiResponse.success(activityService.publishActivity(id));
+        }
+        return ApiResponse.success(activityService.publishActivityForOwner(id, actorId(jwt)));
     }
 
     /**
@@ -136,7 +156,20 @@ public class AdminActivityController {
      */
     @PostMapping("/{id}/cancel")
     public ApiResponse<AdminActivityResponse> cancelActivity(
+            @AuthenticationPrincipal Jwt jwt,
             @Positive(message = "活动ID必须大于0") @PathVariable Long id) {
-        return ApiResponse.success(activityService.cancelActivity(id));
+        if (isAdmin(jwt)) {
+            return ApiResponse.success(activityService.cancelActivity(id));
+        }
+        return ApiResponse.success(activityService.cancelActivityForOwner(id, actorId(jwt)));
+    }
+
+    private Long actorId(Jwt jwt) {
+        return Long.valueOf(jwt.getSubject());
+    }
+
+    private boolean isAdmin(Jwt jwt) {
+        List<String> roles = jwt.getClaimAsStringList("roles");
+        return roles != null && roles.contains(SystemRole.ADMIN.getDatabaseValue());
     }
 }

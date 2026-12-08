@@ -18,6 +18,14 @@ public interface ActivitySessionService {
             Long operatorId
     );
 
+    /** 主办方修改自己创建的活动场次，非本人活动时抛出 403 */
+    AdminActivitySessionResponse updateSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            UpdateActivitySessionRequest request,
+            Long ownerId
+    );
+
     /**
      * 查询指定活动的全部场次
      *
@@ -25,6 +33,9 @@ public interface ActivitySessionService {
      * @return 按开始时间排列的场次列表
      */
     List<AdminActivitySessionResponse> listSessionsForAdmin(Long activityId);
+
+    /** 主办方查询自己创建的活动场次 */
+    List<AdminActivitySessionResponse> listSessionsForOwner(Long activityId, Long ownerId);
 
     /**
      * 为未取消的活动创建场次
@@ -38,6 +49,13 @@ public interface ActivitySessionService {
             CreateActivitySessionRequest request
     );
 
+    /** 主办方为自己创建的活动创建场次 */
+    AdminActivitySessionResponse createSessionForOwner(
+            Long activityId,
+            CreateActivitySessionRequest request,
+            Long ownerId
+    );
+
     /**
      * 物理删除草稿活动下的指定场次
      *
@@ -47,6 +65,13 @@ public interface ActivitySessionService {
     void deleteDraftSession(
             Long activityId,
             Long sessionId
+    );
+
+    /** 主办方删除自己创建的草稿活动场次 */
+    void deleteDraftSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            Long ownerId
     );
 
     /**
@@ -73,5 +98,12 @@ public interface ActivitySessionService {
     AdminActivitySessionResponse cancelSession(
             Long activityId,
             Long sessionId
+    );
+
+    /** 主办方取消自己创建的活动场次 */
+    AdminActivitySessionResponse cancelSessionForOwner(
+            Long activityId,
+            Long sessionId,
+            Long ownerId
     );
 }

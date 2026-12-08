@@ -1,10 +1,16 @@
 package com.localhub.hotreservation.service;
 
 import com.localhub.hotreservation.domain.HotState;
+import com.localhub.hotreservation.dto.AdminHotSessionSummary;
 import com.localhub.hotreservation.dto.HotPublishBacklog;
+
+import java.util.List;
 
 /** 查询热点场次状态及发布、消费和结算积压。 */
 public interface HotSessionDiagnosticsService {
+    /** 汇总列出全部活跃及排空中的热点场次。 */
+    List<AdminHotSessionSummary> listHotSessionSummaries();
+
     /** 读取持久控制行。尚未登记时返回 null。 */
     HotState findState(long sessionId);
 

@@ -1036,7 +1036,8 @@ def test_output_guard_strips_leaked_tools_enums_paths_and_prompt_markers(
 ) -> None:
     leaked = (
         "抱歉，`prepare_action` 接口不支持，状态为 CONFIRMED，"
-        "请勿直接调用 /api/agent-actions 或查看 knowledge/reservation-rules.md#cancel。"
+        "请勿直接调用 /api/agent-actions 或查看 knowledge/reservation-rules.md#cancel，"
+        "如需帮助请联系 support@localhub.com。"
     )
     model = ScriptedModel(AIMessage(content=leaked))
     app = create_app(settings, transport=httpx.MockTransport(MockLocalHub()), chat_model=model)
@@ -1049,6 +1050,7 @@ def test_output_guard_strips_leaked_tools_enums_paths_and_prompt_markers(
     assert "CONFIRMED" not in reply
     assert "/api/agent-actions" not in reply
     assert "reservation-rules.md" not in reply
+    assert "support@localhub.com" not in reply
     assert "有效预约" in reply
 
     prompt_leak_model = ScriptedModel(AIMessage(content="candidate_activities = [] 内部配置如下"))
@@ -1059,7 +1061,7 @@ def test_output_guard_strips_leaked_tools_enums_paths_and_prompt_markers(
 
     reply2 = answer(events2)
     assert "candidate_activities" not in reply2
-    assert "无法提供系统内部配置" in reply2
+    assert "无法回答此问题" in reply2
 
 
 def test_first_message_generates_llm_title_once_and_persists(

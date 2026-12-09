@@ -257,9 +257,9 @@ def test_static_ui_ux_regression_guards() -> None:
     assert "renderTurnMinimap" in render_js
     assert "lh-minimap-dot" in render_js
 
-    # 5. Rules prompt strictly separates unavailable KB vs not-covered rules and forbids fake contact info
+    # 5. Rules prompt strictly separates out-of-scope, unavailable KB, and not-covered rules and forbids fake contact info
     prompt_source = (STATIC_DIR.parent / "app" / "agent" / "prompts.py").read_text(encoding="utf-8")
-    assert "严格区分以下两种情况" in prompt_source
+    assert "严格区分以下三种情况" in prompt_source
     assert "严禁编造客服电话" in prompt_source
 
     # 6. Conversation delete menu, confirm dialog, and defensive state cleanup

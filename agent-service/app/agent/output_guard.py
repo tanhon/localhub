@@ -25,6 +25,8 @@ _API_PATH_RE = re.compile(r"`?/api/(?:v1/)?[A-Za-z0-9_./{}-]+`?")
 _INTERNAL_FILE_RE = re.compile(
     r"`?(?:agent-service/)?(?:knowledge/[A-Za-z0-9_.-]+\.md(?:#[A-Za-z0-9_-]+)?|app/[A-Za-z0-9_./-]+\.py)`?"
 )
+# 匹配可能被模型编造的平台官方域名邮箱（公开规则与接口均未提供客服邮箱）
+_FAKE_LOCALHUB_EMAIL_RE = re.compile(r"`?[A-Za-z0-9._%+-]+@localhub\.[A-Za-z]{2,}`?", re.IGNORECASE)
 
 _EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     # 工具名称
@@ -105,9 +107,10 @@ def sanitize_user_facing_answer(text: str) -> str:
         if marker in text:
             return _SAFE_REFUSAL
 
-    # 替换内部接口路径和仓库文件路径
+    # 替换内部接口路径、仓库文件路径与编造的平台邮箱
     cleaned = _API_PATH_RE.sub("平台服务", text)
     cleaned = _INTERNAL_FILE_RE.sub("平台公开规则", cleaned)
+    cleaned = _FAKE_LOCALHUB_EMAIL_RE.sub("暂未公开", cleaned)
     # 将技术枚举、工具名和参数名替换为面向用户的中文表述，并清理多余词尾
     for pattern, replacement in _TOKEN_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)

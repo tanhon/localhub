@@ -457,7 +457,7 @@ class ConversationStore:
             traces: list[TurnTrace] = []
             for row in trace_rows:
                 try:
-                    parsed = json.loads(row["trace_json"])
+                    parsed: TurnTrace = json.loads(row["trace_json"])
                     if isinstance(parsed, dict):
                         traces.append(parsed)
                 except ValueError:

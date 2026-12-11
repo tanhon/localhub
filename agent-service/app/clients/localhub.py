@@ -380,7 +380,8 @@ class LocalHubClient:
 
     async def confirm_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:
         return await self._action_request(
-            "POST", f"/api/agent-actions/{canonical_action_id(action_id)}/confirm", access_token
+            "POST", f"/api/agent-actions/{canonical_action_id(action_id)}/confirm", access_token,
+            allow_accepted=True,
         )
 
     async def reject_agent_action(self, access_token: str, action_id: str) -> AgentActionSnapshot:
@@ -395,11 +396,20 @@ class LocalHubClient:
         access_token: str,
         *,
         payload: dict[str, str | int] | None = None,
+        allow_accepted: bool = False,
     ) -> AgentActionSnapshot:
         response = await self._request(
-            method, path, access_token=access_token, payload=payload, action_request=True
+            method, path, access_token=access_token, payload=payload, action_request=True,
+            allow_accepted=allow_accepted,
         )
-        return to_public_action_snapshot(_read_data(response, JavaResponse[JavaAgentAction]))
+        action = _read_data(response, JavaResponse[JavaAgentAction])
+        if allow_accepted:
+            expected_statuses = (
+                {"EXECUTING", "UNKNOWN"} if response.status_code == 202 else {"SUCCEEDED", "FAILED"}
+            )
+            if action.status not in expected_statuses:
+                raise LocalHubApiError(502)
+        return to_public_action_snapshot(action)
 
     async def _request(
         self,
@@ -411,6 +421,7 @@ class LocalHubClient:
         params: dict[str, str | int | None] | None = None,
         allow_not_found: bool = False,
         action_request: bool = False,
+        allow_accepted: bool = False,
     ) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"} if access_token is not None else None
         
@@ -427,9 +438,9 @@ class LocalHubClient:
         except httpx.HTTPError:
             raise LocalHubApiError(502) from None
 
-        if response.status_code == 200:
-            return response
         status = response.status_code
+        if status == 200 or (allow_accepted and status == 202):
+            return response
         if action_request and status in ACTION_BUSINESS_ERRORS:
             raise LocalHubApiError(status, detail=_action_error_detail(response, access_token))
         

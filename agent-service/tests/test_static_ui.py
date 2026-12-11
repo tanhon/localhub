@@ -277,3 +277,9 @@ def test_static_ui_ux_regression_guards() -> None:
     assert "isAdminUser" in app_js
     assert "syncTraceToggleUi" in app_js
     assert 'eventName === "trace"' in app_js
+
+    # 8. Hot-session EXECUTING short polling and UNKNOWN retry-confirm (P1-B)
+    assert "重试确认" in render_js
+    assert "scheduleActionPoll" in app_js
+    assert "clearAllActionPolls" in app_js
+    assert 'current.status === "UNKNOWN"' in app_js

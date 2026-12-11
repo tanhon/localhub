@@ -666,30 +666,43 @@ export function renderConfirmationCard(cardState, handlers) {
       })
     );
   } else {
+    const isExecuting = status === "EXECUTING";
+    const actionPending = Boolean(cardState.busy || cardState.refreshing);
     bodyNodes.push(
       el("div", { className: "lh-confirm-card__outcome lh-confirm-card__outcome--warning" }, [
         el("span", {
-          text:
-            status === "EXECUTING"
-              ? "系统正在处理中，可稍后点击刷新查看最新结果。"
-              : "当前状态暂未明确，请点击刷新查看最新结果。",
+          text: isExecuting
+            ? "正在为你处理，系统会自动刷新结果，也可点击刷新查看最新状态。"
+            : "当前结果暂未明确，可点击「刷新状态」核实，或点击「重试确认」继续提交原申请。",
         }),
       ])
     );
-    bodyNodes.push(
-      el("div", { className: "lh-confirm-card__footer" }, [
-        el(
-          "button",
-          {
-            type: "button",
-            className: "lh-btn lh-btn--secondary lh-btn--sm",
-            disabled: Boolean(cardState.refreshing),
-            on: { click: () => handlers.onRefresh(cardState.actionId) },
-          },
-          [createSvgIcon("refresh", 14), cardState.refreshing ? "正在刷新…" : "刷新状态"]
-        ),
-      ])
+    const footerButtons = [];
+    if (!isExecuting) {
+      footerButtons.push(
+        el("button", {
+          type: "button",
+          className: `lh-btn lh-btn--primary lh-btn--sm${cardState.busy === "confirm" ? " is-loading" : ""}`,
+          text: cardState.busy === "confirm" ? "正在重试确认…" : "重试确认",
+          disabled: actionPending,
+          attrs: { "aria-busy": cardState.busy === "confirm" ? "true" : "false" },
+          on: { click: () => handlers.onConfirm(cardState.actionId) },
+        })
+      );
+    }
+    footerButtons.push(
+      el(
+        "button",
+        {
+          type: "button",
+          className: "lh-btn lh-btn--secondary lh-btn--sm",
+          disabled: actionPending,
+          on: { click: () => handlers.onRefresh(cardState.actionId) },
+        },
+        [createSvgIcon("refresh", 14), cardState.refreshing ? "正在刷新…" : "刷新状态"]
+      )
     );
+    bodyNodes.push(el("div", { className: "lh-confirm-card__footer" }, footerButtons));
   }
 
   return el(

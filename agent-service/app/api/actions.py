@@ -63,7 +63,10 @@ async def confirm_action(
     action_id: str,
     session_pair: Annotated[SessionPair, Depends(require_csrf)],
 ) -> AgentActionSnapshot:
-    return await _proxy_action(request, response, action_id, session_pair, "confirm")
+    action = await _proxy_action(request, response, action_id, session_pair, "confirm")
+    if action["status"] in {"EXECUTING", "UNKNOWN"}:
+        response.status_code = 202
+    return action
 
 
 @router.post("/{action_id:path}/reject")

@@ -110,6 +110,7 @@ const state = {
   titles: new Map(), // conversationId -> derived short title
   streams: new Map(), // conversationId -> StreamRunState (independent per conversation!)
   actions: new Map(), // actionId -> normalized ActionCardState
+  actionPollTimers: new Map(), // actionId -> { timerId, remaining, convId }
   expiredProbed: new Set(), // actionIds already probed once upon reaching 00:00
   drafts: new Map(), // key (conversationId | "__draft__") -> string
   selectedSessions: new Map(), // key -> { sessionId, title, startsAt, endsAt, autoPrompt }
@@ -132,6 +133,8 @@ const state = {
 
 const INTEGRATED_MODE = isIntegratedMode();
 const WORKSPACE_TITLE = "LocalHub AI 助手 · 发现同城活动与智能预约";
+const HOT_ACTION_POLL_INTERVAL_MS = 1500;
+const HOT_ACTION_POLL_MAX_ATTEMPTS = 6;
 
 function applyIntegratedLinks() {
   if (!INTEGRATED_MODE) return;
@@ -1092,10 +1095,52 @@ function handleSessionExpired(message = "登录已失效，请重新登录。") 
   setActiveView("login");
 }
 
+function stopActionPoll(actionId) {
+  const existing = state.actionPollTimers.get(actionId);
+  if (!existing) return;
+  window.clearTimeout(existing.timerId);
+  state.actionPollTimers.delete(actionId);
+}
+
+function clearAllActionPolls() {
+  for (const entry of state.actionPollTimers.values()) {
+    window.clearTimeout(entry.timerId);
+  }
+  state.actionPollTimers.clear();
+}
+
+function scheduleActionPoll(
+  actionId,
+  targetConvId = state.currentConversationId,
+  remaining = HOT_ACTION_POLL_MAX_ATTEMPTS
+) {
+  stopActionPoll(actionId);
+  if (!state.user || !targetConvId || remaining <= 0) return;
+  if (targetConvId !== state.currentConversationId) return;
+
+  const timerId = window.setTimeout(() => {
+    state.actionPollTimers.delete(actionId);
+    if (!state.user || targetConvId !== state.currentConversationId) return;
+    const current = state.actions.get(actionId);
+    if (!current || current.status !== "EXECUTING" || current.busy || current.refreshing) {
+      return;
+    }
+    void handleRefreshAction(actionId, targetConvId, { pollRemaining: remaining - 1 });
+  }, HOT_ACTION_POLL_INTERVAL_MS);
+
+  state.actionPollTimers.set(actionId, { timerId, remaining, convId: targetConvId });
+}
+
 async function handleActionDecision(actionId, kind) {
   const current = state.actions.get(actionId);
-  if (!current || current.busy || current.status !== "PENDING") return;
+  const canSubmit =
+    current &&
+    !current.busy &&
+    (current.status === "PENDING" || (kind === "confirm" && current.status === "UNKNOWN"));
+  if (!canSubmit) return;
 
+  const targetConvId = state.currentConversationId;
+  stopActionPoll(actionId);
   current.busy = kind;
   current.networkError = null;
   state.actions.set(actionId, current);
@@ -1106,6 +1151,11 @@ async function handleActionDecision(actionId, kind) {
       kind === "confirm" ? await confirmAction(actionId) : await rejectAction(actionId);
     const updated = normalizeActionSnapshot(snapshot);
     state.actions.set(actionId, updated);
+    if (updated.status === "EXECUTING") {
+      scheduleActionPoll(actionId, targetConvId);
+    } else {
+      stopActionPoll(actionId);
+    }
     renderSidebar();
     renderChatArea("none");
   } catch (error) {
@@ -1133,7 +1183,8 @@ async function handleActionDecision(actionId, kind) {
   }
 }
 
-async function handleRefreshAction(actionId, targetConvId = state.currentConversationId) {
+async function handleRefreshAction(actionId, targetConvId = state.currentConversationId, options = {}) {
+  stopActionPoll(actionId);
   const existing = state.actions.get(actionId);
   if (existing) {
     existing.refreshing = true;
@@ -1147,6 +1198,17 @@ async function handleRefreshAction(actionId, targetConvId = state.currentConvers
     const snapshot = await getAction(actionId);
     const updated = normalizeActionSnapshot(snapshot);
     state.actions.set(actionId, updated);
+    if (updated.status === "EXECUTING" && targetConvId === state.currentConversationId) {
+      const nextRemaining =
+        typeof options.pollRemaining === "number"
+          ? options.pollRemaining
+          : HOT_ACTION_POLL_MAX_ATTEMPTS;
+      if (nextRemaining > 0) {
+        scheduleActionPoll(actionId, targetConvId, nextRemaining);
+      }
+    } else {
+      stopActionPoll(actionId);
+    }
     renderSidebar();
     if (targetConvId === state.currentConversationId) {
       renderChatArea("none");
@@ -1217,6 +1279,12 @@ async function hydrateConversationActions(convId) {
   renderSidebar();
   if (state.currentConversationId === convId) {
     renderChatArea("none");
+    for (const ref of combinedRefs) {
+      const card = state.actions.get(ref.actionId);
+      if (card && card.status === "EXECUTING") {
+        scheduleActionPoll(ref.actionId, convId);
+      }
+    }
   }
 }
 
@@ -1251,6 +1319,7 @@ function tickCountdowns() {
 }
 
 function abortAllStreams() {
+  clearAllActionPolls();
   for (const run of state.streams.values()) {
     if (run.streaming && run.controller) {
       try {
@@ -1330,6 +1399,7 @@ function commitRunToCache(convId, run) {
 
 async function selectConversation(convId) {
   if (!convId || !isConversationAlive(convId)) return;
+  clearAllActionPolls();
   closeConvContextMenu();
   state.currentConversationId = convId;
   state.unreadCompletedIds.delete(convId);

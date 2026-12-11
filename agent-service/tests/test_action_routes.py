@@ -21,20 +21,23 @@ type Operation = Literal["get", "confirm", "reject"]
 
 
 def action_snapshot(status: str, action_type: str) -> dict:
+    target_id = LARGE_ID + 1 if action_type.startswith("CANCEL_") else None
     result = None
     if status == "SUCCEEDED":
+        is_waitlist = action_type in {"JOIN_WAITLIST", "CANCEL_WAITLIST"}
+        business_id = target_id if target_id is not None else LARGE_ID + 3
         result = {
-            "reservationOrderId": LARGE_ID + 3 if action_type != "JOIN_WAITLIST" else None,
-            "waitlistEntryId": LARGE_ID + 4 if action_type == "JOIN_WAITLIST" else None,
+            "reservationOrderId": None if is_waitlist else business_id,
+            "waitlistEntryId": business_id if is_waitlist else None,
         }
     return {
         "actionId": ACTION_ID,
         "actionType": action_type,
         "sessionId": LARGE_ID,
-        "targetId": LARGE_ID + 1 if action_type.startswith("CANCEL_") else None,
+        "targetId": target_id,
         "status": status,
         "expiresAt": TIMESTAMP,
-        "confirmedAt": TIMESTAMP if status in {"SUCCEEDED", "FAILED"} else None,
+        "confirmedAt": TIMESTAMP if status in {"SUCCEEDED", "FAILED", "EXECUTING", "UNKNOWN"} else None,
         "createdAt": TIMESTAMP,
         "card": {
             "activityId": LARGE_ID + 2,
@@ -100,25 +103,32 @@ def sign_in(client: TestClient, store: SessionStore) -> tuple[str, dict[str, str
     return session_id, {"Origin": ORIGIN, "X-CSRF-Token": session.csrf_token}
 
 
-@pytest.mark.parametrize("operation,status,action_type", [
-    ("get", "PENDING", "CANCEL_WAITLIST"),
-    ("confirm", "SUCCEEDED", "RESERVE"),
-    ("confirm", "SUCCEEDED", "JOIN_WAITLIST"),
-    ("confirm", "FAILED", "JOIN_WAITLIST"),
-    ("reject", "REJECTED", "JOIN_WAITLIST"),
+@pytest.mark.parametrize("operation,http_status,status,action_type", [
+    ("get", 200, "PENDING", "CANCEL_WAITLIST"),
+    ("get", 200, "EXECUTING", "RESERVE"),
+    ("get", 200, "UNKNOWN", "RESERVE"),
+    ("get", 200, "SUCCEEDED", "CANCEL_WAITLIST"),
+    ("get", 200, "FAILED", "JOIN_WAITLIST"),
+    ("confirm", 202, "EXECUTING", "RESERVE"),
+    ("confirm", 202, "UNKNOWN", "CANCEL_WAITLIST"),
+    ("confirm", 200, "SUCCEEDED", "RESERVE"),
+    ("confirm", 200, "SUCCEEDED", "JOIN_WAITLIST"),
+    ("confirm", 200, "SUCCEEDED", "CANCEL_WAITLIST"),
+    ("confirm", 200, "FAILED", "JOIN_WAITLIST"),
+    ("reject", 200, "REJECTED", "JOIN_WAITLIST"),
 ])
-def test_proxy_preserves_snapshot_and_long_ids(api, operation, status, action_type) -> None:
+def test_proxy_preserves_snapshot_and_long_ids(api, operation, http_status, status, action_type) -> None:
     client, store, backend = api
     _, headers = sign_in(client, store)
     expected = action_snapshot(status, action_type)
-    backend.reply = httpx.Response(200, json={"data": expected})
+    backend.reply = httpx.Response(http_status, json={"code": 200, "data": expected})
 
     response = client.request(
         method(operation), url(operation, ACTION_ID.upper()),
         headers={} if operation == "get" else headers,
     )
 
-    assert response.status_code == 200
+    assert response.status_code == http_status
     assert response.headers["cache-control"] == "no-store"
     expected["sessionId"] = str(LARGE_ID)
     if expected["targetId"] is not None:
@@ -132,6 +142,30 @@ def test_proxy_preserves_snapshot_and_long_ids(api, operation, status, action_ty
     assert [(req.method, req.url.path) for req in backend.calls] == [
         (method(operation), f"/api/agent-actions/{ACTION_ID}{suffix(operation)}")
     ]
+
+
+@pytest.mark.parametrize("operation,http_status,status", [
+    ("confirm", 202, "PENDING"),
+    ("confirm", 202, "SUCCEEDED"),
+    ("confirm", 202, "FAILED"),
+    ("confirm", 202, None),
+    ("confirm", 200, "EXECUTING"),
+    ("confirm", 200, "UNKNOWN"),
+    ("get", 202, "EXECUTING"),
+    ("reject", 202, "UNKNOWN"),
+])
+def test_proxy_rejects_invalid_action_http_status(api, operation, http_status, status) -> None:
+    client, store, backend = api
+    _, headers = sign_in(client, store)
+    backend.reply = httpx.Response(
+        http_status, json={"code": 200, "data": action_snapshot(status, "RESERVE") if status else {}}
+    )
+
+    response = client.request(method(operation), url(operation), headers=headers)
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": UPSTREAM_ERRORS[502]}
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize("operation", ["get", "confirm", "reject"])

@@ -1,8 +1,10 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import suppress
-from typing import Annotated, Any, TypedDict
+from dataclasses import replace
+from time import perf_counter
+from typing import Annotated, Any, TypeGuard, TypedDict
 from uuid import uuid4
 
 import anyio
@@ -14,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from starlette.types import Receive, Scope, Send
 
 from app.agent.graph import AgentModelError
-from app.agent.state import ActivityCard, AgentRuntimeContext, Citation, ConfirmationCard, Stage
+from app.agent.state import ActivityCard, AgentRuntimeContext, Citation, ConfirmationCard, RecentActionSummary, Stage
 from app.agent.title_generator import fallback_conversation_title, generate_conversation_title
 from app.agent.trace import TraceCollector, resolve_turn_error_category
 from app.auth.dependencies import (
@@ -22,8 +24,9 @@ from app.auth.dependencies import (
     require_authenticated_user,
     require_authenticated_write,
 )
-from app.clients.localhub import NO_STORE
+from app.clients.localhub import AgentActionSnapshot, LocalHubApiError, NO_STORE, canonical_action_id
 from app.storage.conversations import ConversationDetail, ConversationStore, ConversationSummary
+from app.tools.read_tools import JAVA_LONG_MAX
 
 
 router = APIRouter(prefix="/api/v1/conversations")
@@ -145,6 +148,137 @@ LOCALHUB_STREAM_ERRORS = {
     504: StreamError(code="LOCALHUB_TIMEOUT", message="查询超时，请稍后重试。", retryable=True),
 }
 
+ACTION_TYPE_LABELS = {
+    "RESERVE": "预约场次",
+    "JOIN_WAITLIST": "申请候补",
+    "CANCEL_RESERVATION": "取消预约",
+    "CANCEL_WAITLIST": "取消候补",
+}
+ACTION_STATUS_LABELS = {
+    "PENDING": "待确认",
+    "EXECUTING": "处理中",
+    "UNKNOWN": "结果待核实",
+    "SUCCEEDED": "操作已执行成功",
+    "REJECTED": "已放弃",
+    "FAILED": "执行未成功",
+    "EXPIRED": "已过期",
+}
+RECENT_ACTION_SYNC_TIMEOUT_SECONDS = 1.5
+
+
+def _valid_business_id(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str) and 0 < len(value) <= 19
+        and value.isascii() and value.isdecimal() and value[0] != "0"
+        and int(value) <= JAVA_LONG_MAX
+    )
+
+
+def _recent_action_summary(action_id: str, snapshot: AgentActionSnapshot) -> RecentActionSummary | None:
+    action_type = ACTION_TYPE_LABELS.get(snapshot.get("actionType", ""))
+    status = ACTION_STATUS_LABELS.get(snapshot.get("status", ""))
+    session_id = snapshot.get("sessionId")
+    if snapshot.get("actionId") != action_id or not action_type or not status or not _valid_business_id(session_id):
+        return None
+    summary = RecentActionSummary(actionTypeLabel=action_type, statusLabel=status, sessionId=session_id)
+    result = snapshot.get("result") or {}
+    for record_id in (result.get("reservationOrderId"), result.get("waitlistEntryId")):
+        if _valid_business_id(record_id):
+            summary["recordId"] = record_id
+            break
+    return summary
+
+
+def _expired_action_error(
+    tasks: Iterable[asyncio.Task[AgentActionSnapshot]],
+) -> LocalHubApiError | None:
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if isinstance(error, LocalHubApiError) and error.status_code == 401:
+                return error
+    return None
+
+
+async def _sync_recent_actions(
+    request: Request, store: ConversationStore, user: AuthenticatedContext, conversation_id: str
+) -> tuple[tuple[RecentActionSummary, ...], bool]:
+    action_ids = await store.list_recent_action_ids(conversation_id, user.user_id, limit=3)
+    if not action_ids:
+        return (), False
+
+    client = request.app.state.localhub_client
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RECENT_ACTION_SYNC_TIMEOUT_SECONDS
+    tasks: dict[asyncio.Task[AgentActionSnapshot], str] = {}
+    summaries: dict[str, RecentActionSummary] = {}
+    incomplete = False
+    failure: Exception | None = None
+    outcomes: list[AgentActionSnapshot | BaseException] = []
+    try:
+        for action_id in action_ids:
+            try:
+                canonical_id = canonical_action_id(action_id)
+            except LocalHubApiError:
+                incomplete = True
+                continue
+            task = asyncio.create_task(client.get_agent_action(user.access_token, canonical_id))
+            tasks[task] = canonical_id
+
+        pending = set(tasks)
+        while pending:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                incomplete = True
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                incomplete = True
+                break
+            if _expired_action_error(done) is not None:
+                break
+            for task in done:
+                try:
+                    snapshot = task.result()
+                except LocalHubApiError:
+                    incomplete = True
+                    continue
+                summary = _recent_action_summary(tasks[task], snapshot)
+                if summary is None:
+                    incomplete = True
+                else:
+                    summaries[tasks[task]] = summary
+    except Exception as error:
+        failure = error
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        try:
+            if tasks:
+                cleanup = asyncio.gather(*tasks, return_exceptions=True)
+                try:
+                    outcomes = await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
+        finally:
+            # 客户端断开时也要处理已经收到的 401，否则旧会话仍可继续发请求。
+            expired_error = _expired_action_error(tasks)
+            if expired_error is not None:
+                request.app.state.session_store.delete(user.session_id)
+
+    if expired_error is not None:
+        raise expired_error
+    if failure is not None:
+        raise failure
+    for outcome in outcomes:
+        if isinstance(outcome, Exception) and not isinstance(outcome, LocalHubApiError):
+            raise outcome
+    return tuple(summaries[action_id] for action_id in action_ids if action_id in summaries), incomplete
+
 
 # 事件流异常识别
 def _stream_error(error: Exception) -> StreamError:
@@ -247,13 +381,29 @@ async def _stream_message(
 
         async def run_graph() -> dict:
             try:
-                # 禁用本轮 LangSmith 跟踪，避免额外发送个人查询和异常详情。
-                with tracing_context(enabled=False, parent=False):
-                    return await request.app.state.agent_graph.ainvoke(
-                        {"messages": [HumanMessage(content=content)]},
-                        {"configurable": {"thread_id": conversation_id, "runtime": runtime}},
-                        durability="sync",  # 开始准备操作前，先保存包含工具调用 ID 的检查点
+                sync_started = perf_counter()
+                try:
+                    recent_actions, incomplete = await _sync_recent_actions(request, store, user, conversation_id)
+                except (Exception, asyncio.CancelledError):
+                    trace_collector.record_node("sync_recent_actions", sync_started, status="error")
+                    raise
+                if recent_actions or incomplete:
+                    trace_collector.record_node(
+                        "sync_recent_actions", sync_started, status="degraded" if incomplete else "ok"
                     )
+                turn_runtime = replace(runtime, recent_actions=recent_actions, recent_actions_incomplete=incomplete)
+                # 禁用本轮 LangSmith 跟踪，避免额外发送个人查询和异常详情。
+                try:
+                    with tracing_context(enabled=False, parent=False):
+                        return await request.app.state.agent_graph.ainvoke(
+                            {"messages": [HumanMessage(content=content)]},
+                            {"configurable": {"thread_id": conversation_id, "runtime": turn_runtime}},
+                            durability="sync",  # 开始准备操作前，先保存包含工具调用 ID 的检查点
+                        )
+                except HTTPException as error:
+                    if error.status_code == 401:
+                        request.app.state.session_store.delete(user.session_id)
+                    raise
             finally:
                 # None 通知 SSE 消费端，图已结束，可以取结果或异常
                 events.put_nowait(None)
@@ -333,8 +483,6 @@ async def _stream_message(
             with suppress(Exception):
                 fallback_title = await resolve_title_task(wait_seconds=0.0)
                 await store.set_title_if_empty(conversation_id, user.user_id, fallback_title)
-        if isinstance(error, HTTPException) and error.status_code == 401:
-            request.app.state.session_store.delete(user.session_id)
         stream_err = _stream_error(error)
         err_category = (
             "UPSTREAM_ERROR"

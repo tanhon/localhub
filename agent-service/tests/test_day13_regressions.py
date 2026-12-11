@@ -274,4 +274,13 @@ def test_restart_preserves_multi_turn_checkpoint_reject_replay_and_cross_user_is
         turn2 = stream(client_a, path, headers_a, "那帮我换个别的吧")
         assert answer(turn2) == "好的，刚才那场羽毛球已放弃，我们看其他场次。"
         human_history = [m.content for m in model2.inputs[0] if isinstance(m, HumanMessage)]
-        assert human_history == ["我想约羽毛球", "那帮我换个别的吧"]
+        assert len(human_history) == 2
+        assert human_history[0] == "我想约羽毛球"
+        assert "[系统实时状态同步" in human_history[1]
+        assert human_history[1].endswith("用户本轮消息：那帮我换个别的吧")
+        # 持久化消息列表保持纯净用户原话，不写入瞬态同步锚点
+        detail_after = client_a.get(path).json()
+        assert [m["content"] for m in detail_after["messages"] if m["role"] == "user"] == [
+            "我想约羽毛球",
+            "那帮我换个别的吧",
+        ]

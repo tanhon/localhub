@@ -768,6 +768,10 @@ class MockActionLocalHub(MockLocalHub):
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path in {"/api/reservations", "/api/waitlists"}:
+            assert request.method == "GET" and request.headers["authorization"] == f"Bearer {JWT_A}"
+            status = "CONFIRMED" if path == "/api/reservations" else "WAITING"
+            return api_response(page({"id": ORDER_ID, "sessionId": ACTION_SESSION_ID, "status": status}))
         if not path.startswith("/api/agent-actions"):
             return super().__call__(request)
 
@@ -1006,7 +1010,9 @@ def test_prepare_cancel_actions_forward_target_id_and_emit_card(
     settings: Settings, action_type: str
 ) -> None:
     backend = MockActionLocalHub()
+    query_tool = "list_my_reservations" if action_type == "CANCEL_RESERVATION" else "list_my_waitlists"
     model = ScriptedModel(
+        ask((query_tool, {})),
         ask(("prepare_action", {
             "action_type": action_type,
             "session_id": ACTION_SESSION_ID,
@@ -1181,6 +1187,7 @@ def test_confirmation_card_action_refs_persist_across_restart_and_backfill_from_
 ) -> None:
     backend = MockActionLocalHub()
     model = ScriptedModel(
+        ask(("list_my_reservations", {})),
         ask(("prepare_action", {
             "action_type": "CANCEL_RESERVATION",
             "session_id": ACTION_SESSION_ID,

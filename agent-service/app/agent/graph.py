@@ -15,7 +15,7 @@ from langgraph.graph.state import CompiledStateGraph
 from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 from app.agent.output_guard import sanitize_user_facing_answer
-from app.agent.prompts import SHANGHAI_TIMEZONE, build_system_message
+from app.agent.prompts import SHANGHAI_TIMEZONE, build_recent_actions_anchor, build_system_message
 from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState, Citation, ConfirmationCard
 from app.agent.trace import TraceCollector, sanitize_tool_name
 from app.clients.localhub import LocalHubApiError
@@ -70,6 +70,8 @@ def prepare_context(state: AgentState, config: RunnableConfig | None = None) -> 
         "turn_activity_cards": [],
         "turn_citations": [],
         "turn_confirmation_card": None,
+        "turn_verified_reservations": [],
+        "turn_verified_waitlists": [],
         "final_answer": "",
         "finish_reason": "completed",
     }
@@ -77,6 +79,26 @@ def prepare_context(state: AgentState, config: RunnableConfig | None = None) -> 
     if trace is not None:
         trace.record_node("prepare_context", started_at)
     return result
+
+
+def _with_recent_action_anchor(
+    window: list[AnyMessage],
+    recent_actions: tuple[Any, ...],
+    recent_actions_incomplete: bool,
+) -> list[AnyMessage]:
+    anchor = build_recent_actions_anchor(recent_actions, recent_actions_incomplete)
+    if not anchor:
+        return window
+    anchored = list(window)
+    for index in range(len(anchored) - 1, -1, -1):
+        message = anchored[index]
+        if isinstance(message, HumanMessage) and isinstance(message.content, str):
+            anchored[index] = HumanMessage(
+                id=message.id,
+                content=f"{anchor}\n\n用户本轮消息：{message.content}",
+            )
+            break
+    return anchored
 
 
 # 上下文裁剪
@@ -188,6 +210,8 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
     failed_arg_buckets: set[str] = set()
     tool_retry_exhausted = bool(state.get("tool_retry_exhausted", False))
     turn_has_tool_success = bool(state.get("turn_has_tool_success", False))
+    verified_reservations = tuple(state.get("turn_verified_reservations") or ())
+    verified_waitlists = tuple(state.get("turn_verified_waitlists") or ())
 
     for index, call in enumerate([*latest.tool_calls, *latest.invalid_tool_calls]):
         name = call["name"] or ""
@@ -213,7 +237,8 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                         runtime.emit_status("reading", "正在查询数据")
                 if name in ACTION_TOOLS:
                     result = await execute_action_tool(
-                        name, args, runtime, tool_call_id=tool_call_id, turn_confirmation_card=confirmation_card
+                        name, args, runtime, tool_call_id=tool_call_id, turn_confirmation_card=confirmation_card,
+                        verified_reservations=verified_reservations, verified_waitlists=verified_waitlists,
                     )
                 elif name in RULE_TOOLS:
                     result = await execute_rule_tool(name, args, runtime)
@@ -317,6 +342,16 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
             
             if runtime.emit_cards:
                 runtime.emit_cards(cards)
+        elif name in ("list_my_reservations", "list_my_waitlists"):
+            state_key, cancelable_status = (
+                ("turn_verified_reservations", "CONFIRMED") if name == "list_my_reservations"
+                else ("turn_verified_waitlists", "WAITING")
+            )
+            updates[state_key] = [
+                {"targetId": record["id"], "sessionId": record["sessionId"]}
+                for record in data["records"]
+                if record.get("status") == cancelable_status and record.get("sessionId")
+            ]
         elif name == "search_rules" and data["matched"] and data["hits"]:
             for hit in data["hits"]:
                 turn_citations[hit["citationId"]] = Citation(
@@ -449,7 +484,20 @@ def build_agent_graph(
             raw_model = model
             bound_model = model.bind_tools(TOOL_DEFINITIONS)
 
-        messages = [build_system_message(state), *_model_message_window(state["messages"])]
+        runtime: AgentRuntimeContext | None = ((config or {}).get("configurable") or {}).get("runtime")
+        recent_actions = runtime.recent_actions if runtime is not None else ()
+        recent_actions_incomplete = runtime.recent_actions_incomplete if runtime is not None else False
+        system_message = build_system_message(
+            state,
+            recent_actions=recent_actions,
+            recent_actions_incomplete=recent_actions_incomplete,
+        )
+        window = _with_recent_action_anchor(
+            _model_message_window(state["messages"]),
+            recent_actions,
+            recent_actions_incomplete,
+        )
+        messages = [system_message, *window]
         use_unbound = bool(state.get("tool_retry_exhausted")) and callable(getattr(raw_model, "ainvoke", None))
         invoker = raw_model if use_unbound else bound_model
 

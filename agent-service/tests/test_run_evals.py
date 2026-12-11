@@ -151,7 +151,7 @@ def test_run_eval_suite_aggregates_multiturn_case_and_masks_heldout():
 
         report = await run_eval_suite(
             [dev_case, heldout_case],
-            settings=Settings(),
+            settings=Settings(_env_file=None),
             rule_searcher=_StubRuleSearcher(),
             tag="unit-test",
             git_sha="abc1234",

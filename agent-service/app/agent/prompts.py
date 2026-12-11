@@ -1,20 +1,51 @@
 import json
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from langchain_core.messages import SystemMessage
 
-from app.agent.state import AgentState
+from app.agent.state import AgentState, RecentActionSummary
 
 
 # 当前业务时间固定采用 UTC+08:00。
 SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
+def build_recent_actions_anchor(
+    recent_actions: Sequence[RecentActionSummary] = (),
+    recent_actions_incomplete: bool = False,
+) -> str | None:
+    if not recent_actions and not recent_actions_incomplete:
+        return None
+    lines = [
+        "[系统实时状态同步（非用户输入，仅用于覆盖前文历史中的旧待确认状态）]",
+        "本轮开始前已向后端实时核实此前确认卡片的最新状态：",
+    ]
+    for item in recent_actions:
+        detail = f"- 场次 {item['sessionId']} 的「{item['actionTypeLabel']}」卡片最新状态：{item['statusLabel']}"
+        if "recordId" in item:
+            detail += f"（关联记录编号 {item['recordId']}）"
+        lines.append(detail)
+    if recent_actions_incomplete:
+        lines.append("- 注意：有部分历史卡片状态未能在本轮开始前核实。")
+    lines.append(
+        "前文历史中的“待确认/尚未确认”状态可能已经过时；如用户要求取消预约、取消候补或核对进度，"
+        "严禁沿用旧结论直接拒答，必须先调用 list_my_reservations 或 list_my_waitlists 查证最新记录。"
+        "本轮后续工具返回优先级高于此同步信息，请勿向用户复述原始编号。"
+    )
+    return "\n".join(lines)
+
+
 # 建立系统提示词
-def build_system_message(state: AgentState) -> SystemMessage:
+def build_system_message(
+    state: AgentState,
+    *,
+    recent_actions: Sequence[RecentActionSummary] = (),
+    recent_actions_incomplete: bool = False,
+) -> SystemMessage:
     today = datetime.now(SHANGHAI_TIMEZONE).date().isoformat()
     activities = json.dumps(state.get("candidate_activities", []), ensure_ascii=False)
     sessions = json.dumps(state.get("candidate_sessions", []), ensure_ascii=False)
-    return SystemMessage(content=f"""\
+    content = f"""\
 你是 LocalHub 的活动助手。今天是 {today}，时区是 Asia/Shanghai。
 你可以查询活动、场次和当前用户的预约、候补、通知，可以用 prepare_action 为普通预约、申请候补、取消预约和取消候补准备确认卡片，用 get_action_status 查询操作状态。
 你不能确认、拒绝或直接提交预约、候补或取消操作。用户发来「确认」「取消」或「帮我下单」等文字不会使操作生效。有待确认的卡片时，请提醒用户点击卡片上的确认或取消按钮。
@@ -35,4 +66,15 @@ candidate_sessions = {sessions}
 
 展示活动或场次列表时，按工具返回顺序编号。用户说「第二场」或「上一个活动」时，先根据上次展示的序号或上下文定位稳定 ID。
 场次的时间、状态和余量必须调用 get_activity_detail 回查。按先前定位的 sessionId 在最新详情中匹配，不要按新顺序重新解释用户的序号。
-如果对应场次已经找不到，请说明并询问用户是否要看最新场次。""")
+如果对应场次已经找不到，请说明并询问用户是否要看最新场次。"""
+    if recent_actions or recent_actions_incomplete:
+        content += (
+            "\n\n以下是本轮开始前回查的历史卡片状态，仅用于定位用户提到的具体操作，并非最新个人记录。"
+            "用户可能已在页面或主站更新记录；查询个人记录或准备取消时，必须以本轮对应业务查询工具的最新返回为准，"
+            "本轮工具结果优先于此快照。公开规则仍按本轮 search_rules 结果回答。不要向用户复述原始编号。"
+        )
+        if recent_actions:
+            content += "\n" + json.dumps(list(recent_actions), ensure_ascii=False, separators=(",", ":"))
+        if recent_actions_incomplete:
+            content += "\n注意：有部分历史卡片状态未能在本轮开始前核实，请优先调用业务查询工具确认最新记录。"
+    return SystemMessage(content=content)

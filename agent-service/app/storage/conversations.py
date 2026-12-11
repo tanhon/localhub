@@ -256,6 +256,29 @@ class ConversationStore:
             ):
                 pass
 
+    async def list_recent_action_ids(
+        self, conversation_id: str, owner_user_id: str, *, limit: int = 3
+    ) -> list[str]:
+        if limit <= 0:
+            return []
+        async with self._lock:
+            rows = await self._db.execute_fetchall(
+                """
+                SELECT ca.action_id
+                FROM conversation_actions ca
+                INNER JOIN conversations c ON c.conversation_id = ca.conversation_id
+                WHERE ca.conversation_id = ?
+                  AND ca.owner_user_id = ?
+                  AND c.owner_user_id = ?
+                  AND c.deleted_at IS NULL
+                  AND ca.message_id IS NOT NULL
+                ORDER BY ca.created_at DESC, ca.rowid DESC
+                LIMIT ?
+                """,
+                (conversation_id, owner_user_id, owner_user_id, limit),
+            )
+        return [row["action_id"].strip().lower() for row in rows]
+
     @asynccontextmanager
     async def _write_transaction(self) -> AsyncIterator[None]:
         # 同一连接上的读写共用锁，避免其他协程读到尚未提交的修改。

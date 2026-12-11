@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -58,6 +58,13 @@ class ConfirmationCard(TypedDict):
     summary: str
 
 
+class RecentActionSummary(TypedDict):
+    actionTypeLabel: str
+    statusLabel: str
+    sessionId: str
+    recordId: NotRequired[str]
+
+
 Stage = Literal["working", "reading", "preparing"]
 
 # 本次Graph运行的临时上下文
@@ -75,6 +82,8 @@ class AgentRuntimeContext:
     rule_top_k: int = 4
     emit_citations: Callable[[list[Citation]], None] | None = None
     trace_collector: TraceCollector | None = None
+    recent_actions: tuple[RecentActionSummary, ...] = ()
+    recent_actions_incomplete: bool = False
 
 # 包含需要追踪的信息，所有的节点都能读取和更新这个中心状态
 class AgentState(TypedDict):
@@ -90,5 +99,7 @@ class AgentState(TypedDict):
     turn_activity_cards: list[ActivityCard]
     turn_citations: list[Citation]
     turn_confirmation_card: ConfirmationCard | None
+    turn_verified_reservations: list[dict[str, str]]
+    turn_verified_waitlists: list[dict[str, str]]
     final_answer: str
     finish_reason: Literal["completed", "awaiting_confirmation"]

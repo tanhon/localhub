@@ -57,6 +57,8 @@ async def execute_action_tool(
     *,
     tool_call_id: str,
     turn_confirmation_card: "ConfirmationCard | None" = None,
+    verified_reservations: tuple[dict[str, str], ...] | None = None,
+    verified_waitlists: tuple[dict[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     model, _ = ACTION_TOOLS[name]
     if name == "prepare_action" and turn_confirmation_card is not None:
@@ -71,6 +73,17 @@ async def execute_action_tool(
     client = runtime.localhub_client
     try:
         if isinstance(params, PrepareActionArguments):
+            verified, action_label, record_name, query_tool = {
+                "CANCEL_RESERVATION": (verified_reservations, "取消预约", "预约单", "list_my_reservations"),
+                "CANCEL_WAITLIST": (verified_waitlists, "取消候补", "候补记录", "list_my_waitlists"),
+            }.get(params.action_type, (None, "", "", ""))
+            target = {"targetId": str(params.target_id), "sessionId": str(params.session_id)}
+            if verified is not None and target not in verified:
+                return _tool_error(
+                    "VERIFICATION_REQUIRED",
+                    f"准备{action_label}前，必须先在本轮调用 {query_tool} "
+                    f"核实该{record_name}当前仍为有效可取消状态，并匹配正确的 session_id 与 target_id。",
+                )
             # 同一工具调用从检查点重放时，Java 使用相同请求 ID 返回原操作
             request_id = str(uuid5(NAMESPACE_URL, f"localhub:prepare:{runtime.conversation_id}:{tool_call_id}"))
             

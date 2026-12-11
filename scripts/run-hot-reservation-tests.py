@@ -5,14 +5,15 @@
 """
 from pathlib import Path
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
-import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +49,11 @@ def start_cluster(compose):
             time.sleep(2)
 
 
+def stop_redis():
+    for port in (7401, 7402, 7403):
+        subprocess.run(["redis-cli", "-p", str(port), "SHUTDOWN", "NOSAVE"], capture_output=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -71,31 +77,42 @@ def main():
         with socket.socket() as connection:
             if connection.connect_ex(("127.0.0.1", port)) == 0:
                 raise SystemExit(f"测试端口 {port} 已占用，未启动测试。")
-    schema = None
-    redis_started = False
-    compose_started = False
-    data = ROOT / "target" / ("hot-it-redis-" + uuid.uuid4().hex[:12])
     env["MYSQL_PWD"] = env["LOCALHUB_DB_PASSWORD"]
     mysql = ["mysql", "-h127.0.0.1", "-u" + env.get("LOCALHUB_DB_USERNAME", "root")]
-    try:
-        clone = run(["python", "scripts/prepare-hot-reservation-baseline.py"], env=env, capture_output=True, text=True, encoding="utf-8").stdout
-        schema = re.search(r"BENCH_SCHEMA=(localhub_bench_[0-9a-f]{12})", clone).group(1)
+    with ExitStack() as cleanup:
+        clone = subprocess.run(
+            ["python", "scripts/prepare-hot-reservation-baseline.py", "--refresh-test-hotspots"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        schema_match = re.search(r"^BENCH_SCHEMA=(localhub_bench_[0-9a-f]{12})$", clone.stdout, re.MULTILINE)
+        if schema_match:
+            schema = schema_match.group(1)
+            cleanup.callback(run, [*mysql, "-e", f"DROP DATABASE `{schema}`"], env=env)
+        clone.check_returncode()
+        if not schema_match:
+            raise RuntimeError("未找到隔离数据库名。")
         print("使用隔离数据库：", schema, flush=True)
         with (ROOT / "src/main/resources/db/mysql/schema.sql").open("rb") as stream:
             run([*mysql, schema], stdin=stream, env=env)
-        compose_started = True
+        cleanup.callback(run, [*compose, "down", "-v"])
         start_cluster(compose)
         powershell = shutil.which("pwsh") or shutil.which("powershell")
         if not powershell:
             raise SystemExit("未找到 PowerShell（pwsh 或 powershell）。")
+        target = ROOT / "target"
+        target.mkdir(exist_ok=True)
+        data = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="hot-it-redis-", dir=target))
         run([powershell, "-NoProfile", "-File", "scripts/start-local-redis-cluster.ps1", "-FirstPort", "7401", "-DataDirectory", data])
-        redis_started = True
+        cleanup.callback(stop_redis)
+        # Windows Redis CLI 从标准输入读取命令时才会保留哈希标签的花括号。
+        run(["redis-cli", "-e", "-c", "-p", "7401"],
+            input="SET localhub:auth:{auth-revocation}:ready 1 NX\n", text=True)
         # 本机 Windows AF_UNIX 临时路径兼容设置，只作用于测试 JVM。
         env["JAVA_TOOL_OPTIONS"] = env.get("JAVA_TOOL_OPTIONS", "") + " -Djdk.net.unixdomain.tmpdir=" + (ROOT / "target").as_posix()
         mvn = shutil.which("mvn")
         log_name = "hot-reservation-verification.log"
         test_args = [
-            "-Dtest=HotReservationIT,HotReservationControllerTest,HotReservationServiceImplTest,"
+            "-Dtest=AgentActionHotIT,HotReservationIT,HotReservationControllerTest,HotReservationServiceImplTest,"
             "HotSessionMaintenanceServiceImplTest,HotReservationProcessorImplTest,"
             "HotStreamConsumerLoopTest,HotSessionPhaseTest,HotRedisCacheTest,PublicActivityDetailCacheIT"
         ]
@@ -115,17 +132,11 @@ def main():
                          "-Dlocalhub.hot.barrier.probe=true",
                          f"-Dlocalhub.hot.barrier.output={label}"]
         with (ROOT / "target" / log_name).open("w", encoding="utf-8") as output:
-            run([mvn, "-q", f"-Dlocalhub.benchmark.schema={schema}", *test_args, "test"],
+            # 热点集成测试显式启用隔离 Stream，其余测试禁止从 local 配置连接日常集群。
+            run([mvn, f"-Dlocalhub.benchmark.schema={schema}", "-Dlocalhub.hot-reservation.enabled=false",
+                 *test_args, "test"],
                 env=env, stdout=output, stderr=subprocess.STDOUT)
-        print("热点测试通过；日志与测量结果位于 target/。", flush=True)
-    finally:
-        if redis_started:
-            for port in (7401, 7402, 7403):
-                subprocess.run(["redis-cli", "-p", str(port), "SHUTDOWN", "NOSAVE"], capture_output=True)
-        if compose_started:
-            run([*compose, "down", "-v"])
-        if schema and re.fullmatch(r"localhub_bench_[0-9a-f]{12}", schema):
-            run([*mysql, "-e", f"DROP DATABASE `{schema}`"], env=env)
+    print("热点测试通过，隔离资源已清理；日志与测量结果位于 target/。", flush=True)
 
 
 if __name__ == "__main__":

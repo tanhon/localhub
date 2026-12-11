@@ -19,6 +19,16 @@ SELECT s.id, s.capacity, s.remaining_capacity,
 FROM activity_session s WHERE s.id IN (5371, 5375) ORDER BY s.id;
 """
 EXPECTED = "5371\t130\t100\t30\t0\n5375\t240\t0\t240\t2000"
+REFRESH_HOTSPOTS = """
+UPDATE activity_session
+SET booking_start_time=NOW() - INTERVAL 1 HOUR, booking_end_time=NOW() + INTERVAL 1 HOUR,
+    start_time=NOW() + INTERVAL 2 HOUR, end_time=NOW() + INTERVAL 3 HOUR
+WHERE (id IN (5371, 5375) AND booking_end_time <= NOW())
+   OR (id=5373 AND end_time <= NOW());
+UPDATE waitlist_entry
+SET status='WAITING', processed_at=NULL
+WHERE session_id=5375 AND status='EXPIRED';
+"""
 
 
 def main():
@@ -26,6 +36,8 @@ def main():
     parser.add_argument("--port", type=int, default=3306)
     parser.add_argument("--user", default=os.environ.get("LOCALHUB_DB_USERNAME"))
     parser.add_argument("--login-path", help="MySQL credentials saved with mysql_config_editor")
+    parser.add_argument("--refresh-test-hotspots", action="store_true",
+                        help="Restore test waiters and refresh expired test windows in the clone")
     args = parser.parse_args()
 
     connection = []
@@ -45,7 +57,10 @@ def main():
         return subprocess.run(command, input=sql, capture_output=True, text=True, encoding="utf-8",
                               env=env, check=True).stdout.strip()
 
-    if mysql(HOTSPOTS, SOURCE) != EXPECTED:
+    source_check = HOTSPOTS
+    if args.refresh_test_hotspots:
+        source_check = HOTSPOTS.replace("w.status='WAITING'", "w.status IN ('WAITING', 'EXPIRED')")
+    if mysql(source_check, SOURCE) != EXPECTED:
         raise SystemExit("The source hotspots do not match the expected seed data.")
 
     target = "localhub_bench_" + uuid.uuid4().hex[:12]
@@ -63,6 +78,8 @@ def main():
         with dump.open("rb") as stream:
             subprocess.run(["mysql", *connection, f"--database={target}"], stdin=stream, env=env, check=True)
 
+    if args.refresh_test_hotspots:
+        mysql(REFRESH_HOTSPOTS, target)
     if mysql(HOTSPOTS, target) != EXPECTED:
         raise SystemExit("The clone does not match the expected seed data.")
     print("Verified both hotspots in the isolated schema.")

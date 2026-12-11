@@ -18,6 +18,11 @@ import com.localhub.agentaction.mapper.AgentActionMapper;
 import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.hotreservation.domain.HotCommand;
+import com.localhub.hotreservation.dto.HotCommandRequest;
+import com.localhub.hotreservation.dto.HotCommandResponse;
+import com.localhub.hotreservation.exception.HotAdmissionRejectedException;
+import com.localhub.hotreservation.service.HotReservationService;
 import com.localhub.reservation.domain.ReservationOrder;
 import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.dto.CreateReservationRequest;
@@ -64,20 +69,26 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import static com.localhub.agentaction.domain.AgentActionStatus.EXECUTING;
 import static com.localhub.agentaction.domain.AgentActionStatus.EXPIRED;
 import static com.localhub.agentaction.domain.AgentActionStatus.FAILED;
 import static com.localhub.agentaction.domain.AgentActionStatus.PENDING;
 import static com.localhub.agentaction.domain.AgentActionStatus.REJECTED;
 import static com.localhub.agentaction.domain.AgentActionStatus.SUCCEEDED;
+import static com.localhub.agentaction.domain.AgentActionStatus.UNKNOWN;
+import static com.localhub.agentaction.domain.AgentActionType.CANCEL_RESERVATION;
+import static com.localhub.agentaction.domain.AgentActionType.CANCEL_WAITLIST;
 import static com.localhub.agentaction.domain.AgentActionType.JOIN_WAITLIST;
 import static com.localhub.agentaction.domain.AgentActionType.RESERVE;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
@@ -98,6 +109,7 @@ class AgentActionServiceImplTest {
     private static final int LOW_CAPACITY_THRESHOLD = 5;
     private static final String REQUEST_ID = "request-42";
     private static final String ACTION_ID = "589a6888-06fe-47a0-b554-c0761fd9d121";
+    private static final String HOT_REQUEST_ID = "34ad2aed-612e-45fa-b342-24543fa021cd";
     private static final String AUTH_VERSION = "7";
     private static final long RESERVATION_ID = 88L;
     private static final long WAITLIST_ENTRY_ID = 89L;
@@ -106,6 +118,7 @@ class AgentActionServiceImplTest {
     private static final Clock CLOCK = Clock.fixed(NOW, ZoneId.of("Asia/Shanghai"));
     private static final LocalDateTime BUSINESS_NOW = LocalDateTime.now(CLOCK);
     private static final LocalDateTime UPDATED_AT = utc(STORED_NOW);
+    private static final Instant HOT_CONFIRMED_AT = STORED_NOW.minusSeconds(10);
     private static final PrepareAgentActionRequest RESERVE_REQUEST = request(RESERVE);
     private static final CreateReservationRequest RESERVATION_REQUEST = new CreateReservationRequest(SESSION_ID);
     private static final CreateWaitlistRequest WAITLIST_REQUEST = new CreateWaitlistRequest(SESSION_ID);
@@ -127,6 +140,8 @@ class AgentActionServiceImplTest {
     @Mock
     private WaitlistService waitlistService;
     @Mock
+    private HotReservationService hotReservationService;
+    @Mock
     private AccountWriteGuard accountWriteGuard;
     @Mock
     private PlatformTransactionManager transactions;
@@ -141,7 +156,7 @@ class AgentActionServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new AgentActionServiceImpl(actions, sessions, activities, venues,
-                reservations, waitlist, reservationService, waitlistService, accountWriteGuard,
+                reservations, waitlist, reservationService, waitlistService, hotReservationService, accountWriteGuard,
                 json, CLOCK, transactions, TTL_SECONDS, LOW_CAPACITY_THRESHOLD);
     }
 
@@ -157,19 +172,14 @@ class AgentActionServiceImplTest {
         verifyNoInteractions(actions, sessions, transactions);
     }
 
-    @Test
-    void prepareSupportsCancelReservation() {
-        var request = new PrepareAgentActionRequest(REQUEST_ID, AgentActionType.CANCEL_RESERVATION, SESSION_ID, RESERVATION_ID);
-        var order = new ReservationOrder();
-        order.setId(RESERVATION_ID);
-        order.setUserId(USER_ID);
-        order.setSessionId(SESSION_ID);
-        order.setStatus(ReservationStatus.CONFIRMED);
-
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void prepareSupportsCancelReservation(boolean hot) {
+        var request = new PrepareAgentActionRequest(REQUEST_ID, CANCEL_RESERVATION, SESSION_ID, RESERVATION_ID);
         existingSession(2);
         existingActivity(ActivityStatus.PUBLISHED);
-        when(sessions.isHotSession(SESSION_ID)).thenReturn(false);
-        when(reservations.selectById(RESERVATION_ID)).thenReturn(order);
+        when(sessions.isHotSession(SESSION_ID)).thenReturn(hot);
+        existingReservation();
         existingVenue();
         writeTransaction();
         when(actions.insert(any(AgentAction.class))).thenReturn(1);
@@ -179,21 +189,27 @@ class AgentActionServiceImplTest {
         assertEquals(AgentActionType.CANCEL_RESERVATION, response.actionType());
         assertEquals(RESERVATION_ID, response.targetId());
         assertEquals(PENDING, response.status());
-        assertTrue(response.card().summary().contains("取消预约"));
+        assertEquals(hot ? "准备取消预约，确认后名额将释放，结果可能需要稍等片刻。"
+                : "准备取消预约，确认后名额将释放。", response.card().summary());
     }
 
-    @Test
-    void prepareSupportsCancelWaitlist() {
-        var request = new PrepareAgentActionRequest(REQUEST_ID, AgentActionType.CANCEL_WAITLIST, SESSION_ID, WAITLIST_ENTRY_ID);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void prepareSupportsCancelWaitlist(boolean hot) {
+        var request = new PrepareAgentActionRequest(REQUEST_ID, CANCEL_WAITLIST, SESSION_ID, WAITLIST_ENTRY_ID);
         var entry = new WaitlistEntry();
         entry.setId(WAITLIST_ENTRY_ID);
         entry.setUserId(USER_ID);
         entry.setSessionId(SESSION_ID);
         entry.setStatus(WaitlistStatus.WAITING);
 
-        existingSession(0);
+        var session = existingSession(0);
         existingActivity(ActivityStatus.PUBLISHED);
-        when(sessions.isHotSession(SESSION_ID)).thenReturn(false);
+        if (hot) {
+            session.setStartTime(BUSINESS_NOW.minusMinutes(1));
+            session.setBookingEndTime(BUSINESS_NOW.minusHours(1));
+        }
+        when(sessions.isHotSession(SESSION_ID)).thenReturn(hot);
         when(waitlist.selectOwnedById(USER_ID, WAITLIST_ENTRY_ID)).thenReturn(entry);
         existingVenue();
         writeTransaction();
@@ -204,7 +220,8 @@ class AgentActionServiceImplTest {
         assertEquals(AgentActionType.CANCEL_WAITLIST, response.actionType());
         assertEquals(WAITLIST_ENTRY_ID, response.targetId());
         assertEquals(PENDING, response.status());
-        assertTrue(response.card().summary().contains("取消候补"));
+        assertEquals(hot ? "准备取消候补排队，确认后结果可能需要稍等片刻。"
+                : "准备取消候补排队。", response.card().summary());
     }
 
     @ParameterizedTest
@@ -278,16 +295,39 @@ class AgentActionServiceImplTest {
         assertPrepareFailure(RESERVE_REQUEST, ErrorCode.CONFLICT);
     }
 
-    @Test
-    void prepareRejectsHotSession() {
-        existingSession(2);
+    @ParameterizedTest
+    @EnumSource(value = AgentActionType.class, names = {"RESERVE", "JOIN_WAITLIST"})
+    void prepareHotReservationAndWaitlistLeaveCapacityAndQueueChecksToHotAdmission(AgentActionType type) {
+        int remainingCapacity = type == RESERVE ? 0 : 2;
+        existingSession(remainingCapacity);
         existingActivity(ActivityStatus.PUBLISHED);
         when(sessions.isHotSession(SESSION_ID)).thenReturn(true);
+        existingVenue();
+        writeTransaction();
+        when(actions.insert(any())).thenReturn(1);
 
-        var error = assertPrepareFailure(RESERVE_REQUEST, ErrorCode.CONFLICT);
+        var response = service.prepare(USER_ID, request(type));
 
-        assertEquals("该场次已启用热点模式，请使用热点申请接口", error.getMessage());
-        verifyNoInteractions(reservations, waitlist);
+        assertEquals(PENDING, response.status());
+        assertEquals(remainingCapacity, response.card().remainingCapacitySnapshot());
+        assertEquals(type == RESERVE ? "准备预约，该场次较热门、名额可能较少，确认后结果可能需要稍等片刻。"
+                : "准备加入候补，该场次较热门，确认后结果可能需要稍等片刻。", response.card().summary());
+        verifyNoInteractions(waitlist, hotReservationService);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ActivityStatus.class, names = {"DRAFT", "CANCELLED", "PUBLISHED"})
+    void prepareHotCancellationRequiresPublishedActivityAndOpenBooking(ActivityStatus status) {
+        var session = existingSession(2);
+        existingActivity(status);
+        when(sessions.isHotSession(SESSION_ID)).thenReturn(true);
+        existingReservation();
+        if (status == ActivityStatus.PUBLISHED) {
+            session.setBookingStartTime(BUSINESS_NOW.plusMinutes(1));
+        }
+
+        var request = new PrepareAgentActionRequest(REQUEST_ID, CANCEL_RESERVATION, SESSION_ID, RESERVATION_ID);
+        assertPrepareFailure(request, ErrorCode.CONFLICT);
     }
 
     @ParameterizedTest
@@ -605,6 +645,7 @@ class AgentActionServiceImplTest {
     void confirmCommitsReservationAndSuccessSnapshotInTheSameTransaction() {
         var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION))
                 .thenReturn(new ReservationResponse(RESERVATION_ID, SESSION_ID,
@@ -615,8 +656,13 @@ class AgentActionServiceImplTest {
 
         var response = service.confirm(USER_ID, ACTION_ID.toUpperCase(Locale.ROOT), AUTH_VERSION);
 
-        var order = inOrder(actions, transactions, reservationService);
+        var order = inOrder(actions, transactions, sessions, activities, reservationService);
         verifyConfirmLock(order);
+        order.verify(sessions).isHotSession(SESSION_ID);
+        order.verify(sessions).selectActivityIdBySessionId(SESSION_ID);
+        order.verify(activities).selectByIdForShare(ACTIVITY_ID);
+        order.verify(sessions).selectBySessionIdForUpdate(SESSION_ID);
+        order.verify(sessions).isHotSession(SESSION_ID);
         order.verify(reservationService).createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION);
         order.verify(actions).markSucceeded(ACTION_ID, USER_ID, resultJson, UPDATED_AT, UPDATED_AT);
         order.verify(transactions).commit(transaction);
@@ -636,6 +682,7 @@ class AgentActionServiceImplTest {
     void confirmCommitsWaitlistAndSuccessSnapshotInTheSameTransaction() {
         var row = pendingWaitlistAction();
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION))
                 .thenReturn(new WaitlistResponse(WAITLIST_ENTRY_ID, SESSION_ID,
@@ -664,6 +711,7 @@ class AgentActionServiceImplTest {
     void confirmRecordsWaitlistFailureOnlyAfterTheExecutionTransactionRollsBack(ErrorCode code) {
         var row = pendingWaitlistAction();
         var failure = new BusinessException(code);
+        lockNormalSession();
         when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION)).thenThrow(failure);
@@ -692,6 +740,7 @@ class AgentActionServiceImplTest {
     void confirmPropagatesOtherWaitlistFailuresWithoutOpeningTheFailureTransaction(RuntimeException failure) {
         var row = pendingWaitlistAction();
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(waitlistService.apply(USER_ID, WAITLIST_REQUEST, AUTH_VERSION)).thenThrow(failure);
 
@@ -746,6 +795,7 @@ class AgentActionServiceImplTest {
     void confirmPropagatesOtherFailuresWithoutOpeningTheFailureTransaction(RuntimeException failure) {
         var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION)).thenThrow(failure);
 
@@ -788,7 +838,7 @@ class AgentActionServiceImplTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = AgentActionStatus.class, names = {"REJECTED", "EXPIRED", "EXECUTING", "UNKNOWN"})
+    @EnumSource(value = AgentActionStatus.class, names = {"REJECTED", "EXPIRED"})
     void confirmPhaseBRefusesOtherStatesWithoutOverwritingThem(AgentActionStatus status) {
         var winner = storedAction(status, STORED_NOW.plusSeconds(1));
         reservationFailsThenRereads(winner, new BusinessException(ErrorCode.CONFLICT));
@@ -798,6 +848,21 @@ class AgentActionServiceImplTest {
         assertEquals(status, winner.getStatus());
         verifyPhaseBGuard().verify(transactions).commit(failureTransaction);
         verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"EXECUTING", "UNKNOWN"})
+    void confirmPhaseBReturnsConcurrentHotSnapshotWithoutSubmittingOrOverwriting(AgentActionStatus status) {
+        var winner = hotAction(status, RESERVE, null);
+        reservationFailsThenRereads(winner, new BusinessException(ErrorCode.CONFLICT));
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertEquals(status, response.status());
+        assertEquals(HOT_CONFIRMED_AT, response.confirmedAt());
+        verifyPhaseBGuard().verify(transactions).commit(failureTransaction);
+        verifyNoMoreInteractions(actions, transactions, reservationService, accountWriteGuard);
+        verifyNoInteractions(hotReservationService);
     }
 
     @Test
@@ -902,6 +967,7 @@ class AgentActionServiceImplTest {
         row.setActionType(AgentActionType.CANCEL_RESERVATION);
         row.setTargetId(RESERVATION_ID);
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(reservationService.cancelReservation(USER_ID, RESERVATION_ID, AUTH_VERSION))
                 .thenReturn(new ReservationResponse(RESERVATION_ID, SESSION_ID, ReservationStatus.CANCELLED, BUSINESS_NOW, BUSINESS_NOW));
@@ -922,6 +988,7 @@ class AgentActionServiceImplTest {
         row.setActionType(AgentActionType.CANCEL_WAITLIST);
         row.setTargetId(WAITLIST_ENTRY_ID);
         writeTransaction();
+        lockNormalSession();
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
         when(waitlistService.cancel(USER_ID, WAITLIST_ENTRY_ID, AUTH_VERSION))
                 .thenReturn(new WaitlistResponse(WAITLIST_ENTRY_ID, SESSION_ID, WaitlistStatus.CANCELLED, BUSINESS_NOW, null, BUSINESS_NOW));
@@ -934,6 +1001,298 @@ class AgentActionServiceImplTest {
         assertNull(response.result().reservationOrderId());
         assertEquals(WAITLIST_ENTRY_ID, response.result().waitlistEntryId());
         verify(waitlistService).cancel(USER_ID, WAITLIST_ENTRY_ID, AUTH_VERSION);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void confirmCommitsPrivateHotRequestBeforeSubmitting(boolean switchedUnderLock) {
+        var row = storedAction(PENDING, STORED_NOW.plusSeconds(1));
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
+        if (switchedUnderLock) {
+            lockNormalSession();
+            when(sessions.isHotSession(SESSION_ID)).thenReturn(false, true);
+        } else {
+            when(sessions.isHotSession(SESSION_ID)).thenReturn(true);
+        }
+        when(actions.markExecutingHot(eq(ACTION_ID), eq(USER_ID), anyString(), eq(UPDATED_AT))).thenReturn(1);
+        when(hotReservationService.submit(eq(SESSION_ID), eq(USER_ID), eq(7L), any()))
+                .thenAnswer(call -> new HotCommandResponse(
+                        call.getArgument(3, HotCommandRequest.class).requestId(), "ACCEPTED", null, null));
+        when(actions.settleHotStatus(eq(ACTION_ID), eq(USER_ID), anyString(), eq(EXECUTING),
+                eq(null), eq(null), eq(null), eq(UPDATED_AT))).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        var order = inOrder(transactions, actions, sessions, activities, accountWriteGuard, hotReservationService);
+        verifyConfirmLock(order);
+        order.verify(sessions).isHotSession(SESSION_ID);
+        if (switchedUnderLock) {
+            order.verify(sessions).selectActivityIdBySessionId(SESSION_ID);
+            order.verify(activities).selectByIdForShare(ACTIVITY_ID);
+            order.verify(sessions).selectBySessionIdForUpdate(SESSION_ID);
+            order.verify(sessions).isHotSession(SESSION_ID);
+        }
+        order.verify(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+        var requestId = ArgumentCaptor.forClass(String.class);
+        order.verify(actions).markExecutingHot(eq(ACTION_ID), eq(USER_ID), requestId.capture(), eq(UPDATED_AT));
+        order.verify(transactions).commit(transaction);
+        order.verify(hotReservationService).submit(SESSION_ID, USER_ID, 7L,
+                new HotCommandRequest(requestId.getValue(), HotCommand.Kind.RESERVE, null));
+        order.verify(transactions).getTransaction(any());
+        order.verify(actions).settleHotStatus(ACTION_ID, USER_ID, requestId.getValue(), EXECUTING,
+                null, null, null, UPDATED_AT);
+        order.verify(transactions).commit(failureTransaction);
+
+        assertEquals(requestId.getValue(), UUID.fromString(requestId.getValue()).toString());
+        assertNotEquals(ACTION_ID, requestId.getValue());
+        assertEquals(EXECUTING, response.status());
+        assertEquals(STORED_NOW, response.confirmedAt());
+        assertNull(response.result());
+        assertNull(response.error());
+        verifyNoInteractions(reservationService, waitlistService);
+    }
+
+    @ParameterizedTest
+    @MethodSource("hotCommandKinds")
+    void confirmReusesSavedRequestAfterExpiryAndMapsTheSuccessfulResult(
+            AgentActionStatus status, AgentActionType type, HotCommand.Kind kind, Long targetId,
+            long businessId, AgentActionResult result) {
+        var row = hotAction(status, type, targetId);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
+        var request = new HotCommandRequest(HOT_REQUEST_ID, kind, targetId);
+        when(hotReservationService.submit(SESSION_ID, USER_ID, 7L, request))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, "SUCCEEDED", businessId, null));
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, SUCCEEDED,
+                json.writeValueAsString(result), null, null, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        var order = inOrder(transactions, actions, accountWriteGuard, hotReservationService);
+        verifyConfirmLock(order);
+        order.verify(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+        order.verify(transactions).commit(transaction);
+        order.verify(hotReservationService).submit(SESSION_ID, USER_ID, 7L, request);
+        order.verify(transactions).commit(failureTransaction);
+        assertEquals(SUCCEEDED, response.status());
+        assertEquals(HOT_CONFIRMED_AT, response.confirmedAt());
+        assertEquals(result, response.result());
+        assertNull(response.error());
+        verifyNoInteractions(sessions, activities, reservationService, waitlistService);
+    }
+
+    private static Stream<Arguments> hotCommandKinds() {
+        return Stream.of(
+                Arguments.of(EXECUTING, RESERVE, HotCommand.Kind.RESERVE, null,
+                        RESERVATION_ID, new AgentActionResult(RESERVATION_ID, null)),
+                Arguments.of(UNKNOWN, CANCEL_RESERVATION, HotCommand.Kind.CANCEL_RESERVATION, RESERVATION_ID,
+                        RESERVATION_ID, new AgentActionResult(RESERVATION_ID, null)),
+                Arguments.of(UNKNOWN, JOIN_WAITLIST, HotCommand.Kind.JOIN_WAITLIST, null,
+                        WAITLIST_ENTRY_ID, new AgentActionResult(null, WAITLIST_ENTRY_ID)),
+                Arguments.of(EXECUTING, CANCEL_WAITLIST, HotCommand.Kind.LEAVE_WAITLIST, WAITLIST_ENTRY_ID,
+                        WAITLIST_ENTRY_ID, new AgentActionResult(null, WAITLIST_ENTRY_ID))
+        );
+    }
+
+    @Test
+    void confirmWithStaleAuthCannotReplayHotRequest() {
+        var row = hotAction(UNKNOWN, RESERVE, null);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        writeTransaction();
+        var unauthorized = new BusinessException(ErrorCode.UNAUTHORIZED);
+        doThrow(unauthorized).when(accountWriteGuard).requireCurrent(USER_ID, AUTH_VERSION);
+
+        assertSame(unauthorized, assertThrows(BusinessException.class,
+                () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        verifyPhaseAGuard().verify(transactions).rollback(transaction);
+        verifyNoMoreInteractions(actions, transactions);
+        verifyNoInteractions(hotReservationService);
+    }
+
+    @ParameterizedTest
+    @MethodSource("unknownHotSubmitFailures")
+    void confirmKeepsRequestIdWhenHotSubmitFailsWithoutDefinitiveOutcome(RuntimeException failure) {
+        var row = hotAction(EXECUTING, RESERVE, null);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        writeTransaction();
+        when(hotReservationService.submit(SESSION_ID, USER_ID, 7L,
+                new HotCommandRequest(HOT_REQUEST_ID, HotCommand.Kind.RESERVE, null))).thenThrow(failure);
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, UNKNOWN,
+                null, null, null, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertEquals(UNKNOWN, response.status());
+        assertEquals(HOT_REQUEST_ID, row.getHotRequestId());
+        assertEquals(HOT_CONFIRMED_AT, response.confirmedAt());
+        assertNull(response.result());
+        assertNull(response.error());
+    }
+
+    private static Stream<RuntimeException> unknownHotSubmitFailures() {
+        return Stream.of(
+                new HotAdmissionRejectedException(ErrorCode.CONFLICT, "FULL"),
+                new HotAdmissionRejectedException(ErrorCode.SERVICE_UNAVAILABLE, "UNAVAILABLE"),
+                new BusinessException(ErrorCode.SERVICE_UNAVAILABLE),
+                new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR),
+                new DataAccessResourceFailureException("connection unavailable"),
+                new IllegalStateException("publish timed out")
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ErrorCode.class, names = {"BAD_REQUEST", "CONFLICT", "NOT_FOUND"})
+    void confirmSettlesDeterministicHotSubmitFailure(ErrorCode code) {
+        var row = hotAction(EXECUTING, RESERVE, null);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        writeTransaction();
+        String truncated = "错".repeat(255);
+        when(hotReservationService.submit(SESSION_ID, USER_ID, 7L,
+                new HotCommandRequest(HOT_REQUEST_ID, HotCommand.Kind.RESERVE, null)))
+                .thenThrow(new BusinessException(code, truncated + "误"));
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, FAILED,
+                null, code.name(), truncated, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertEquals(FAILED, response.status());
+        assertNull(response.result());
+        assertEquals(new AgentActionError(code.name(), truncated), response.error());
+    }
+
+    @Test
+    void confirmSettlesUnknownPublisherOutcomeWithoutClearingRequestId() {
+        var row = hotAction(EXECUTING, RESERVE, null);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        writeTransaction();
+        when(hotReservationService.submit(SESSION_ID, USER_ID, 7L,
+                new HotCommandRequest(HOT_REQUEST_ID, HotCommand.Kind.RESERVE, null)))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, "UNKNOWN", null, null));
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, UNKNOWN,
+                null, null, null, UPDATED_AT)).thenReturn(1);
+
+        var response = service.confirm(USER_ID, ACTION_ID, AUTH_VERSION);
+
+        assertEquals(UNKNOWN, response.status());
+        assertEquals(HOT_REQUEST_ID, row.getHotRequestId());
+        assertNull(response.result());
+        assertNull(response.error());
+    }
+
+    @Test
+    void confirmReportsSettlementFailureAfterCommittingTheRecoveryPoint() {
+        var row = hotAction(EXECUTING, RESERVE, null);
+        when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID)).thenReturn(row);
+        when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
+        var request = new HotCommandRequest(HOT_REQUEST_ID, HotCommand.Kind.RESERVE, null);
+        when(hotReservationService.submit(SESSION_ID, USER_ID, 7L, request))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, "ACCEPTED", null, null));
+        var failure = new DataAccessResourceFailureException("connection unavailable");
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, EXECUTING,
+                null, null, null, UPDATED_AT)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(RuntimeException.class,
+                () -> service.confirm(USER_ID, ACTION_ID, AUTH_VERSION)));
+
+        var order = inOrder(transactions, hotReservationService);
+        order.verify(transactions).commit(transaction);
+        order.verify(hotReservationService).submit(SESSION_ID, USER_ID, 7L, request);
+        order.verify(transactions).rollback(failureTransaction);
+        assertEquals(EXECUTING, row.getStatus());
+        assertEquals(HOT_REQUEST_ID, row.getHotRequestId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UNKNOWN", "ACCEPTED", "RECOVERING"})
+    void getProjectsOpenHotStatusWithoutWriting(String status) {
+        AgentActionStatus persisted = status.equals("ACCEPTED") ? UNKNOWN : EXECUTING;
+        var row = hotAction(persisted, RESERVE, null);
+        when(actions.selectOwned(ACTION_ID, USER_ID)).thenReturn(row);
+        when(hotReservationService.query(SESSION_ID, USER_ID, HOT_REQUEST_ID))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, status, null, null));
+
+        var response = service.get(USER_ID, ACTION_ID);
+
+        assertEquals(status.equals("UNKNOWN") ? UNKNOWN : EXECUTING, response.status());
+        assertEquals(HOT_CONFIRMED_AT, response.confirmedAt());
+        verify(actions).selectOwned(ACTION_ID, USER_ID);
+        verifyNoMoreInteractions(actions);
+        verifyNoInteractions(transactions);
+    }
+
+    @Test
+    void getReturnsOpenSnapshotWhenHotQueryFails() {
+        var row = hotAction(EXECUTING, RESERVE, null);
+        when(actions.selectOwned(ACTION_ID, USER_ID)).thenReturn(row);
+        when(hotReservationService.query(SESSION_ID, USER_ID, HOT_REQUEST_ID))
+                .thenThrow(new DataAccessResourceFailureException("connection unavailable"));
+
+        var response = service.get(USER_ID, ACTION_ID);
+
+        assertEquals(EXECUTING, response.status());
+        verify(actions).selectOwned(ACTION_ID, USER_ID);
+        verifyNoMoreInteractions(actions);
+        verifyNoInteractions(transactions);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"SUCCEEDED", "FAILED"})
+    void getSettlesTerminalHotResultAfterQueryReturns(AgentActionStatus status) {
+        var row = hotAction(EXECUTING, CANCEL_WAITLIST, WAITLIST_ENTRY_ID);
+        when(actions.selectOwned(ACTION_ID, USER_ID)).thenReturn(row);
+        writeTransaction();
+        var result = status == SUCCEEDED ? new AgentActionResult(null, WAITLIST_ENTRY_ID) : null;
+        String reason = "候".repeat(255);
+        var error = status == FAILED ? new AgentActionError(ErrorCode.CONFLICT.name(), reason) : null;
+        when(hotReservationService.query(SESSION_ID, USER_ID, HOT_REQUEST_ID))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, status.name(),
+                        result == null ? null : WAITLIST_ENTRY_ID, error == null ? null : reason + "补"));
+        String resultJson = result == null ? null : json.writeValueAsString(result);
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, status, resultJson,
+                error == null ? null : error.code(), error == null ? null : error.message(), UPDATED_AT))
+                .thenReturn(1);
+
+        var response = service.get(USER_ID, ACTION_ID);
+
+        var order = inOrder(actions, hotReservationService, transactions);
+        order.verify(actions).selectOwned(ACTION_ID, USER_ID);
+        order.verify(hotReservationService).query(SESSION_ID, USER_ID, HOT_REQUEST_ID);
+        order.verify(transactions).getTransaction(any());
+        order.verify(actions).settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, status, resultJson,
+                error == null ? null : error.code(), error == null ? null : error.message(), UPDATED_AT);
+        order.verify(transactions).commit(transaction);
+        assertEquals(status, response.status());
+        assertEquals(result, response.result());
+        assertEquals(error, response.error());
+    }
+
+    @Test
+    void getReturnsCommittedWinnerWhenHotSettlementLostTheRace() {
+        var row = hotAction(UNKNOWN, RESERVE, null);
+        var winner = executedAction(SUCCEEDED);
+        winner.setHotRequestId(HOT_REQUEST_ID);
+        when(actions.selectOwned(ACTION_ID, USER_ID)).thenReturn(row, winner);
+        writeTransaction();
+        String reason = "场次名额不足";
+        when(hotReservationService.query(SESSION_ID, USER_ID, HOT_REQUEST_ID))
+                .thenReturn(new HotCommandResponse(HOT_REQUEST_ID, "FAILED", null, reason));
+        when(actions.settleHotStatus(ACTION_ID, USER_ID, HOT_REQUEST_ID, FAILED,
+                null, ErrorCode.CONFLICT.name(), reason, UPDATED_AT)).thenReturn(0);
+
+        var response = service.get(USER_ID, ACTION_ID);
+
+        assertExecutedSnapshot(SUCCEEDED, response);
+    }
+
+    private AgentAction hotAction(AgentActionStatus status, AgentActionType type, Long targetId) {
+        var row = storedAction(status, STORED_NOW.minusSeconds(1));
+        row.setActionType(type);
+        row.setTargetId(targetId);
+        row.setConfirmedAt(utc(HOT_CONFIRMED_AT));
+        row.setHotRequestId(HOT_REQUEST_ID);
+        return row;
     }
 
     private AgentAction pendingWaitlistAction() {
@@ -970,10 +1329,22 @@ class AgentActionServiceImplTest {
     }
 
     private void reservationFailsThenRereads(AgentAction locked, BusinessException failure) {
+        lockNormalSession();
         when(transactions.getTransaction(any())).thenReturn(transaction, failureTransaction);
         when(actions.selectOwnedForUpdate(ACTION_ID, USER_ID))
                 .thenReturn(storedAction(PENDING, STORED_NOW.plusSeconds(1)), locked);
         when(reservationService.createReservation(USER_ID, RESERVATION_REQUEST, AUTH_VERSION)).thenThrow(failure);
+    }
+
+    private void lockNormalSession() {
+        var activity = new Activity();
+        activity.setId(ACTIVITY_ID);
+        var session = new ActivitySession();
+        session.setId(SESSION_ID);
+        session.setActivityId(ACTIVITY_ID);
+        when(sessions.selectActivityIdBySessionId(SESSION_ID)).thenReturn(ACTIVITY_ID);
+        when(activities.selectByIdForShare(ACTIVITY_ID)).thenReturn(activity);
+        when(sessions.selectBySessionIdForUpdate(SESSION_ID)).thenReturn(session);
     }
 
     private InOrder verifyPhaseBGuard() {
@@ -1059,6 +1430,15 @@ class AgentActionServiceImplTest {
         venue.setId(VENUE_ID);
         venue.setName("文化中心");
         when(venues.selectById(VENUE_ID)).thenReturn(venue);
+    }
+
+    private void existingReservation() {
+        var order = new ReservationOrder();
+        order.setId(RESERVATION_ID);
+        order.setUserId(USER_ID);
+        order.setSessionId(SESSION_ID);
+        order.setStatus(ReservationStatus.CONFIRMED);
+        when(reservations.selectById(RESERVATION_ID)).thenReturn(order);
     }
 
     private void writeTransaction() {

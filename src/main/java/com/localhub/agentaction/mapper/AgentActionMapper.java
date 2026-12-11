@@ -77,4 +77,37 @@ public interface AgentActionMapper {
     int markFailed(@Param("id") String id, @Param("userId") long userId,
                    @Param("errorCode") String errorCode, @Param("errorMessage") String errorMessage,
                    @Param("confirmedAt") LocalDateTime confirmedAt, @Param("now") LocalDateTime now);
+
+    /** 提交热点申请前先保存确认时间和重试时复用的申请号 */
+    @Update("""
+            UPDATE agent_action
+            SET hot_request_id = #{hotRequestId},
+                status = 'EXECUTING',
+                confirmed_at = #{now},
+                updated_at = #{now}
+            WHERE id = #{id}
+              AND user_id = #{userId}
+              AND status = 'PENDING'
+              AND hot_request_id IS NULL
+            """)
+    int markExecutingHot(@Param("id") String id, @Param("userId") long userId,
+                         @Param("hotRequestId") String hotRequestId, @Param("now") LocalDateTime now);
+
+    /** 只更新同一申请号的未决操作，保留已写入的终态 */
+    @Update("""
+            UPDATE agent_action
+            SET status = #{status},
+                result_json = #{resultJson,jdbcType=VARCHAR},
+                error_code = #{errorCode,jdbcType=VARCHAR},
+                error_message = #{errorMessage,jdbcType=VARCHAR},
+                updated_at = #{now}
+            WHERE id = #{id}
+                AND user_id = #{userId}
+                AND hot_request_id = #{hotRequestId}
+                AND status IN ('EXECUTING', 'UNKNOWN')
+            """)
+    int settleHotStatus(@Param("id") String id, @Param("userId") long userId,
+                        @Param("hotRequestId") String hotRequestId, @Param("status") AgentActionStatus status,
+                        @Param("resultJson") String resultJson, @Param("errorCode") String errorCode,
+                        @Param("errorMessage") String errorMessage, @Param("now") LocalDateTime now);
 }

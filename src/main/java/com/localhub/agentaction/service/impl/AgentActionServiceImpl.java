@@ -19,6 +19,11 @@ import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.auth.service.AccountWriteGuard;
 import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
+import com.localhub.hotreservation.domain.HotCommand;
+import com.localhub.hotreservation.dto.HotCommandRequest;
+import com.localhub.hotreservation.dto.HotCommandResponse;
+import com.localhub.hotreservation.exception.HotAdmissionRejectedException;
+import com.localhub.hotreservation.service.HotReservationService;
 import com.localhub.reservation.domain.ReservationOrder;
 import com.localhub.reservation.domain.ReservationStatus;
 import com.localhub.reservation.dto.CreateReservationRequest;
@@ -59,6 +64,7 @@ public class AgentActionServiceImpl implements AgentActionService {
     private final WaitlistEntryMapper waitlistEntryMapper;
     private final ReservationService reservationService;
     private final WaitlistService waitlistService;
+    private final HotReservationService hotReservationService;
     private final AccountWriteGuard accountWriteGuard;
     private final JsonMapper json;
     private final Clock clock;
@@ -76,6 +82,7 @@ public class AgentActionServiceImpl implements AgentActionService {
             WaitlistEntryMapper waitlistEntryMapper,
             ReservationService reservationService,
             WaitlistService waitlistService,
+            HotReservationService hotReservationService,
             AccountWriteGuard accountWriteGuard,
             JsonMapper json,
             Clock clock,
@@ -91,6 +98,7 @@ public class AgentActionServiceImpl implements AgentActionService {
         this.waitlistEntryMapper = waitlistEntryMapper;
         this.reservationService = reservationService;
         this.waitlistService = waitlistService;
+        this.hotReservationService = hotReservationService;
         this.accountWriteGuard = accountWriteGuard;
         this.json = json;
         this.clock = clock;
@@ -142,13 +150,32 @@ public class AgentActionServiceImpl implements AgentActionService {
 
     @Override
     public AgentActionResponse get(long userId, String actionId) {
-        AgentAction action = agentActionMapper.selectOwned(canonicalActionId(actionId), userId);
+        AgentAction action = requireOwnedAction(canonicalActionId(actionId), userId);
+        if (!isHotInProgress(action) || action.getHotRequestId() == null) {
+            return toResponse(action);
+        }
 
+        HotCommandResponse response;
+        try {
+            response = hotReservationService.query(action.getSessionId(), userId, action.getHotRequestId());
+        } catch (RuntimeException unavailable) {
+            return toResponse(action);
+        }
+
+        return switch (response.status()) {
+            case "SUCCEEDED", "FAILED" -> settleHotResult(action, userId, response);
+            case "UNKNOWN" -> toResponse(action, AgentActionStatus.UNKNOWN);
+            case "ACCEPTED" -> toResponse(action, AgentActionStatus.EXECUTING);
+            default -> toResponse(action);
+        };
+    }
+
+    private AgentAction requireOwnedAction(String id, long userId) {
+        AgentAction action = agentActionMapper.selectOwned(id, userId);
         if (action == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "操作记录不存在");
         }
-
-        return toResponse(action);
+        return action;
     }
 
     @Override
@@ -183,6 +210,7 @@ public class AgentActionServiceImpl implements AgentActionService {
 
         return switch (outcome.decision()) {
             case SNAPSHOT -> toResponse(outcome.action());
+            case HOT_SUBMIT -> submitHot(outcome.action(), userId, Long.parseLong(authVersion));
             case NOT_FOUND -> throw new BusinessException(ErrorCode.NOT_FOUND, "操作记录不存在");
             case CONFLICT -> throw new BusinessException(ErrorCode.CONFLICT, "当前操作状态不允许确认");
             case EXPIRED_NOW -> throw new BusinessException(ErrorCode.CONFLICT, "操作已过期");
@@ -199,6 +227,9 @@ public class AgentActionServiceImpl implements AgentActionService {
         // 操作卡片不存在，或是已经记录但状态也记录过
         if (action == null || action.getStatus() != AgentActionStatus.PENDING) {
             accountWriteGuard.requireCurrent(userId, authVersion);
+            if (isHotInProgress(action) && action.getHotRequestId() != null) {
+                return new ConfirmOutcome(ConfirmDecision.HOT_SUBMIT, action);
+            }
             return confirmNonPending(action);
         }
 
@@ -214,6 +245,16 @@ public class AgentActionServiceImpl implements AgentActionService {
             }
 
             return new ConfirmOutcome(ConfirmDecision.EXPIRED_NOW, null);
+        }
+
+        Long sessionId = action.getSessionId();
+        if (activitySessionMapper.isHotSession(sessionId)) {
+            return confirmHotLocked(action, userId, authVersion, now);
+        }
+
+        lockActivityAndSession(sessionId);
+        if (activitySessionMapper.isHotSession(sessionId)) {
+            return confirmHotLocked(action, userId, authVersion, now);
         }
 
         // 预约和候补服务都按活动、场次、账号的顺序加锁并复核账号版本
@@ -270,6 +311,112 @@ public class AgentActionServiceImpl implements AgentActionService {
         return new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
     }
 
+    private void lockActivityAndSession(Long sessionId) {
+        Long activityId = activitySessionMapper.selectActivityIdBySessionId(sessionId);
+        if (activityId == null || activityId <= 0) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "活动场次不存在");
+        }
+        if (activityMapper.selectByIdForShare(activityId) == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "活动不存在");
+        }
+        ActivitySession session = activitySessionMapper.selectBySessionIdForUpdate(sessionId);
+        if (session == null || !activityId.equals(session.getActivityId())) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "活动场次不存在");
+        }
+    }
+
+    private ConfirmOutcome confirmHotLocked(AgentAction action, long userId, String authVersion, Instant now) {
+        accountWriteGuard.requireCurrent(userId, authVersion);
+        String requestId = UUID.randomUUID().toString();
+        LocalDateTime confirmedAt = LocalDateTime.ofInstant(now, ZoneOffset.UTC);
+        if (agentActionMapper.markExecutingHot(action.getId(), userId, requestId, confirmedAt) != 1) {
+            throw new IllegalStateException("已锁定的待确认操作未能保存热点申请号");
+        }
+        action.setHotRequestId(requestId);
+        action.setStatus(AgentActionStatus.EXECUTING);
+        action.setConfirmedAt(confirmedAt);
+        action.setUpdatedAt(confirmedAt);
+        return new ConfirmOutcome(ConfirmDecision.HOT_SUBMIT, action);
+    }
+
+    /** 确认事务提交后才发送命令，重试沿用账本中的申请号 */
+    private AgentActionResponse submitHot(AgentAction action, long userId, long authVersion) {
+        HotCommand.Kind kind = switch (action.getActionType()) {
+            case RESERVE -> HotCommand.Kind.RESERVE;
+            case JOIN_WAITLIST -> HotCommand.Kind.JOIN_WAITLIST;
+            case CANCEL_RESERVATION -> HotCommand.Kind.CANCEL_RESERVATION;
+            case CANCEL_WAITLIST -> HotCommand.Kind.LEAVE_WAITLIST;
+        };
+        HotCommandRequest request = new HotCommandRequest(action.getHotRequestId(), kind, action.getTargetId());
+        HotCommandResponse response;
+        try {
+            response = hotReservationService.submit(action.getSessionId(), userId, authVersion, request);
+        } catch (HotAdmissionRejectedException rejected) {
+            // 本次未通过准入，同号的并发重试仍可能已受理。
+            return settleHot(action, userId, AgentActionStatus.UNKNOWN, null, null, null);
+        } catch (BusinessException exception) {
+            ErrorCode code = exception.getErrorCode();
+            if (code == ErrorCode.BAD_REQUEST || isDeterministicFailure(exception)) {
+                return settleHot(action, userId, AgentActionStatus.FAILED, null, code.name(),
+                        truncateErrorMessage(exception.getMessage(), code));
+            }
+            if (code.getCode() < 500) {
+                throw exception;
+            }
+            return settleHot(action, userId, AgentActionStatus.UNKNOWN, null, null, null);
+        } catch (RuntimeException unavailable) {
+            return settleHot(action, userId, AgentActionStatus.UNKNOWN, null, null, null);
+        }
+
+        return switch (response.status()) {
+            case "SUCCEEDED", "FAILED" -> settleHotResult(action, userId, response);
+            case "ACCEPTED" -> settleHot(action, userId, AgentActionStatus.EXECUTING, null, null, null);
+            default -> settleHot(action, userId, AgentActionStatus.UNKNOWN, null, null, null);
+        };
+    }
+
+    private AgentActionResponse settleHotResult(AgentAction action, long userId, HotCommandResponse response) {
+        if ("FAILED".equals(response.status())) {
+            ErrorCode code = ErrorCode.CONFLICT;
+            return settleHot(action, userId, AgentActionStatus.FAILED, null, code.name(),
+                    truncateErrorMessage(response.reason(), code));
+        }
+
+        Long businessId = response.businessId();
+        AgentActionResult result = switch (action.getActionType()) {
+            case RESERVE, CANCEL_RESERVATION -> new AgentActionResult(businessId, null);
+            case JOIN_WAITLIST, CANCEL_WAITLIST -> new AgentActionResult(null, businessId);
+        };
+
+        return settleHot(action, userId, AgentActionStatus.SUCCEEDED, json.writeValueAsString(result), null, null);
+    }
+
+    private AgentActionResponse settleHot(AgentAction action, long userId, AgentActionStatus status,
+                                          String resultJson, String errorCode, String errorMessage) {
+        AgentAction settled = writeTransaction.execute(transaction -> {
+            LocalDateTime now = nowUtc();
+
+            if (agentActionMapper.settleHotStatus(action.getId(), userId, action.getHotRequestId(), status,
+                    resultJson, errorCode, errorMessage, now) == 0) {
+                return requireOwnedAction(action.getId(), userId);
+            }
+
+            action.setStatus(status);
+            action.setResultJson(resultJson);
+            action.setErrorCode(errorCode);
+            action.setErrorMessage(errorMessage);
+            action.setUpdatedAt(now);
+
+            return action;
+        });
+        return toResponse(settled);
+    }
+
+    private static boolean isHotInProgress(AgentAction action) {
+        return action != null
+                && (action.getStatus() == AgentActionStatus.EXECUTING || action.getStatus() == AgentActionStatus.UNKNOWN);
+    }
+
     /**
      *  记录当前操作已失败
      */
@@ -277,12 +424,15 @@ public class AgentActionServiceImpl implements AgentActionService {
         AgentAction action = agentActionMapper.selectOwnedForUpdate(id, userId);
         accountWriteGuard.requireCurrent(userId, authVersion);
 
+        if (isHotInProgress(action)) {
+            return new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
+        }
         if (action == null || action.getStatus() != AgentActionStatus.PENDING) {
             return confirmNonPending(action);
         }
 
         String errorCode = exception.getErrorCode().name();
-        String errorMessage = truncateErrorMessage(exception);
+        String errorMessage = truncateErrorMessage(exception.getMessage(), exception.getErrorCode());
         LocalDateTime confirmedAt = nowUtc();
 
         if (agentActionMapper.markFailed(id, userId, errorCode, errorMessage, confirmedAt, confirmedAt) != 1) {
@@ -306,10 +456,10 @@ public class AgentActionServiceImpl implements AgentActionService {
             return new ConfirmOutcome(ConfirmDecision.NOT_FOUND, null);
         }
 
-        return switch (action.getStatus()) {
-            case SUCCEEDED, FAILED -> new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
-            default -> new ConfirmOutcome(ConfirmDecision.CONFLICT, null);
-        };
+        if (action.getStatus() == AgentActionStatus.SUCCEEDED || action.getStatus() == AgentActionStatus.FAILED) {
+            return new ConfirmOutcome(ConfirmDecision.SNAPSHOT, action);
+        }
+        return new ConfirmOutcome(ConfirmDecision.CONFLICT, null);
     }
 
     /**
@@ -324,11 +474,9 @@ public class AgentActionServiceImpl implements AgentActionService {
     /**
      *  截断错误信息，最长长度为255个字符
      */
-    private static String truncateErrorMessage(BusinessException exception) {
-        String message = exception.getMessage();
-
+    private static String truncateErrorMessage(String message, ErrorCode code) {
         if (message == null || message.isBlank()) {
-            return exception.getErrorCode().getDefaultMessage();
+            return code.getDefaultMessage();
         }
 
         int limit = 255;
@@ -401,28 +549,28 @@ public class AgentActionServiceImpl implements AgentActionService {
         LocalDateTime now = LocalDateTime.now(clock);
         AgentActionType type = request.actionType();
 
+        if (type == AgentActionType.RESERVE || type == AgentActionType.JOIN_WAITLIST) {
+            validateEligibility(activity, session, now);
+        }
+
+        boolean isHotSession = activitySessionMapper.isHotSession(sessionId);
+
         if (type == AgentActionType.CANCEL_RESERVATION) {
-            if (activitySessionMapper.isHotSession(sessionId)) {
-                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
-            }
             preflightCancelReservation(userId, session, request.targetId(), now);
-        } else if (type == AgentActionType.CANCEL_WAITLIST) {
-            if (activitySessionMapper.isHotSession(sessionId)) {
-                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
+
+            if (isHotSession) {
+                validateEligibility(activity, session, now);
             }
+        } else if (type == AgentActionType.CANCEL_WAITLIST) {
             preflightCancelWaitlist(userId, session, request.targetId());
         } else {
-            validateEligibility(activity, session, now);
-
-            if (activitySessionMapper.isHotSession(sessionId)) {
-                throw new BusinessException(ErrorCode.CONFLICT, "该场次已启用热点模式，请使用热点申请接口");
-            }
-
             if (reservationOrderMapper.countConfirmedByUserIdAndSessionId(userId, sessionId) > 0) {
                 throw new BusinessException(ErrorCode.CONFLICT, "你已经预约过该场次");
             }
 
-            validateCapacityAndQueue(userId, type, session);
+            if (!isHotSession) {
+                validateCapacityAndQueue(userId, type, session);
+            }
         }
 
         String venueName = venueMapper.selectById(activity.getVenueId()).getName();
@@ -434,37 +582,51 @@ public class AgentActionServiceImpl implements AgentActionService {
                 session.getStartTime().atZone(clock.getZone()).toInstant(),
                 session.getEndTime().atZone(clock.getZone()).toInstant(),
                 session.getRemainingCapacity(),
-                summarize(type, session.getRemainingCapacity())
+                summarize(type, session.getRemainingCapacity(), isHotSession)
         );
     }
 
+    /**
+     *  热门场次取消预约的参数校验
+     */
     private void preflightCancelReservation(long userId, ActivitySession session, long reservationId, LocalDateTime now) {
         ReservationOrder order = reservationOrderMapper.selectById(reservationId);
+
         if (order == null || !Objects.equals(order.getUserId(), userId)) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "预约订单不存在");
         }
+
         if (!Objects.equals(order.getSessionId(), session.getId())) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标预约与场次不匹配");
         }
+
         if (order.getStatus() != ReservationStatus.CONFIRMED) {
             throw new BusinessException(ErrorCode.CONFLICT, "当前预约状态不允许取消");
         }
+
         if (session.getStatus() != ActivitySessionStatus.SCHEDULED) {
             throw new BusinessException(ErrorCode.CONFLICT, "活动场次状态已变化，暂时不能取消预约");
         }
+
         if (!now.isBefore(session.getBookingEndTime())) {
             throw new BusinessException(ErrorCode.CONFLICT, "已经超过预约取消时间");
         }
     }
 
+    /**
+     *  热门场次取消候补的参数校验
+     */
     private void preflightCancelWaitlist(long userId, ActivitySession session, long entryId) {
         WaitlistEntry entry = waitlistEntryMapper.selectOwnedById(userId, entryId);
+
         if (entry == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "候补记录不存在");
         }
+
         if (!Objects.equals(entry.getSessionId(), session.getId())) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标候补与场次不匹配");
         }
+
         if (entry.getStatus() != WaitlistStatus.WAITING) {
             throw new BusinessException(ErrorCode.CONFLICT, "当前候补状态不允许取消");
         }
@@ -477,15 +639,19 @@ public class AgentActionServiceImpl implements AgentActionService {
         if (activity == null || activity.getStatus() != ActivityStatus.PUBLISHED) {
             throw new BusinessException(ErrorCode.CONFLICT, "活动尚未发布或已经取消");
         }
+
         if (session.getStatus() != ActivitySessionStatus.SCHEDULED) {
             throw new BusinessException(ErrorCode.CONFLICT, "活动场次状态不允许申请");
         }
+
         if (!session.getStartTime().isAfter(now)) {
             throw new BusinessException(ErrorCode.CONFLICT, "活动场次已经开始");
         }
+
         if (now.isBefore(session.getBookingStartTime())) {
             throw new BusinessException(ErrorCode.CONFLICT, "预约尚未开放");
         }
+
         if (!now.isBefore(session.getBookingEndTime())) {
             throw new BusinessException(ErrorCode.CONFLICT, "预约已经截止");
         }
@@ -521,13 +687,24 @@ public class AgentActionServiceImpl implements AgentActionService {
     /**
      *  根据剩余名额决定返回的提示内容
      */
-    private String summarize(AgentActionType type, int remainingCapacity) {
+    private String summarize(AgentActionType type, int remainingCapacity, boolean isHotSession) {
+        if (isHotSession) {
+            return switch (type) {
+                case RESERVE -> "准备预约，该场次较热门、名额可能较少，确认后结果可能需要稍等片刻。";
+                case JOIN_WAITLIST -> "准备加入候补，该场次较热门，确认后结果可能需要稍等片刻。";
+                case CANCEL_RESERVATION -> "准备取消预约，确认后名额将释放，结果可能需要稍等片刻。";
+                case CANCEL_WAITLIST -> "准备取消候补排队，确认后结果可能需要稍等片刻。";
+            };
+        }
+
         if (type == AgentActionType.CANCEL_RESERVATION) {
             return "准备取消预约，确认后名额将释放。";
         }
+
         if (type == AgentActionType.CANCEL_WAITLIST) {
             return "准备取消候补排队。";
         }
+
         if (type == AgentActionType.JOIN_WAITLIST) {
             return "准备加入候补。";
         }
@@ -596,8 +773,11 @@ public class AgentActionServiceImpl implements AgentActionService {
      *  包装成操作响应类
      */
     private AgentActionResponse toResponse(AgentAction action) {
+        return toResponse(action, action.getStatus());
+    }
+
+    private AgentActionResponse toResponse(AgentAction action, AgentActionStatus status) {
         Instant expiresAt = action.getExpiresAt().toInstant(ZoneOffset.UTC);
-        AgentActionStatus status = action.getStatus();
 
         if (status == AgentActionStatus.PENDING && !clock.instant().isBefore(expiresAt)) {
             status = AgentActionStatus.EXPIRED;
@@ -648,7 +828,7 @@ public class AgentActionServiceImpl implements AgentActionService {
     private record RejectOutcome(RejectDecision decision, AgentAction action) {
     }
 
-    private enum ConfirmDecision { SNAPSHOT, NOT_FOUND, CONFLICT, EXPIRED_NOW, UNSUPPORTED_TYPE }
+    private enum ConfirmDecision { SNAPSHOT, HOT_SUBMIT, NOT_FOUND, CONFLICT, EXPIRED_NOW, UNSUPPORTED_TYPE }
 
     private record ConfirmOutcome(ConfirmDecision decision, AgentAction action) {
     }

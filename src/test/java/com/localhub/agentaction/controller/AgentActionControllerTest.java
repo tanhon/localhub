@@ -137,6 +137,28 @@ class AgentActionControllerTest extends JwtMvcTestSupport {
     }
 
     @ParameterizedTest
+    @EnumSource(value = AgentActionStatus.class, names = {"EXECUTING", "UNKNOWN"})
+    void confirmReturnsAcceptedAndGetReturnsOkForAnOpenAction(AgentActionStatus state) throws Exception {
+        var response = snapshot(state, CONFIRMED_AT, null, null);
+        when(agentActionService.confirm(jwtUserId(), ACTION_ID, "0")).thenReturn(response);
+        when(agentActionService.get(jwtUserId(), ACTION_ID)).thenReturn(response);
+
+        mockMvc.perform(authenticatedPost(CONFIRM, ACTION_ID))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.actionId").value(ACTION_ID))
+                .andExpect(jsonPath("$.data.status").value(state.name()))
+                .andExpect(jsonPath("$.data.confirmedAt").value(CONFIRMED_AT.toString()))
+                .andExpect(jsonPath("$.data.result").value(nullValue()))
+                .andExpect(jsonPath("$.data.error").value(nullValue()));
+
+        mockMvc.perform(authenticatedGet(ITEM, ACTION_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.status").value(state.name()));
+    }
+
+    @ParameterizedTest
     @EnumSource(value = ErrorCode.class, names = {"BAD_REQUEST", "UNAUTHORIZED", "NOT_FOUND", "CONFLICT"})
     void confirmReturnsUnifiedBusinessErrors(ErrorCode errorCode) throws Exception {
         when(agentActionService.confirm(jwtUserId(), ACTION_ID, "0")).thenThrow(new BusinessException(errorCode));

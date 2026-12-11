@@ -1,10 +1,10 @@
 package com.localhub.hotreservation.service.impl;
 
-import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
 import com.localhub.hotreservation.config.HotReservationProperties;
 import com.localhub.hotreservation.domain.HotCommand;
 import com.localhub.hotreservation.dto.HotCommandRequest;
+import com.localhub.hotreservation.exception.HotAdmissionRejectedException;
 import com.localhub.hotreservation.service.HotAdmissionCache.Admission;
 import com.localhub.hotreservation.service.HotAdmissionCache.AdmissionStatus;
 import com.localhub.hotreservation.service.HotPublishQueueCache.PublishQueueStats;
@@ -40,16 +40,26 @@ class HotRedisCacheTest {
         when(redis.execute(ArgumentMatchers.<RedisScript<String>>any(), eq(HotRedisSupport.keys(7)),
                 eq(REQUEST_ID), eq("19"), eq("CANCEL_RESERVATION"), eq("9"), eq("7"),
                 eq("5432"), eq("25"), eq("1"), eq("0"), eq("3"), eq("4250")))
-                .thenReturn("NEW:" + body, "EXISTING:" + body, "SETTLED", "GENERATION_CHANGED", "BUSY", "FULL");
+                .thenReturn("NEW:" + body, "EXISTING:" + body, "SETTLED", "GENERATION_CHANGED",
+                        "BUSY", "UNAVAILABLE", "FULL", "WAITLIST_FIRST", "USER_PENDING", "CLOSED", "unexpected", null);
 
         assertEquals(new Admission(AdmissionStatus.NEW, command), admission.admit(7, 19, 0, request, true, 3));
         assertEquals(new Admission(AdmissionStatus.EXISTING, command), admission.admit(7, 19, 0, request, true, 3));
         assertEquals(new Admission(AdmissionStatus.SETTLED, null), admission.admit(7, 19, 0, request, true, 3));
         assertEquals(new Admission(AdmissionStatus.GENERATION_CHANGED, null), admission.admit(7, 19, 0, request, true, 3));
-        assertEquals(ErrorCode.SERVICE_UNAVAILABLE, assertThrows(BusinessException.class,
-                () -> admission.admit(7, 19, 0, request, true, 3)).getErrorCode());
-        assertEquals(ErrorCode.CONFLICT, assertThrows(BusinessException.class,
-                () -> admission.admit(7, 19, 0, request, true, 3)).getErrorCode());
+        assertRejected(admission, request, "BUSY", ErrorCode.SERVICE_UNAVAILABLE);
+        assertRejected(admission, request, "UNAVAILABLE", ErrorCode.SERVICE_UNAVAILABLE);
+        for (String raw : new String[]{"FULL", "WAITLIST_FIRST", "USER_PENDING", "CLOSED", "unexpected", null}) {
+            assertRejected(admission, request, raw, ErrorCode.CONFLICT);
+        }
+    }
+
+    private static void assertRejected(HotAdmissionCacheImpl admission, HotCommandRequest request,
+                                       String raw, ErrorCode code) {
+        HotAdmissionRejectedException rejected = assertThrows(HotAdmissionRejectedException.class,
+                () -> admission.admit(7, 19, 0, request, true, 3));
+        assertEquals(code, rejected.getErrorCode());
+        assertEquals("热点申请未受理：" + raw, rejected.getMessage());
     }
 
     @Test

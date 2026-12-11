@@ -1,10 +1,10 @@
 package com.localhub.hotreservation.service.impl;
 
-import com.localhub.common.exception.BusinessException;
 import com.localhub.common.exception.ErrorCode;
 import com.localhub.hotreservation.config.HotReservationProperties;
 import com.localhub.hotreservation.domain.HotCommand;
 import com.localhub.hotreservation.dto.HotCommandRequest;
+import com.localhub.hotreservation.exception.HotAdmissionRejectedException;
 import com.localhub.hotreservation.service.HotAdmissionCache;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -53,9 +53,9 @@ public class HotAdmissionCacheImpl implements HotAdmissionCache {
         if (raw != null && raw.startsWith(EXISTING_PREFIX))
             return new Admission(AdmissionStatus.EXISTING, json.readValue(raw.substring(EXISTING_PREFIX.length()), HotCommand.class));
 
-        throw new BusinessException(
+        throw new HotAdmissionRejectedException(
                 "UNAVAILABLE".equals(raw) || "BUSY".equals(raw) ? ErrorCode.SERVICE_UNAVAILABLE : ErrorCode.CONFLICT,
-                "热点申请未受理：" + raw);
+                raw);
     }
 
     @Override

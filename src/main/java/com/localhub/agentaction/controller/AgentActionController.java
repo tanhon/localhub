@@ -1,10 +1,12 @@
 package com.localhub.agentaction.controller;
 
+import com.localhub.agentaction.domain.AgentActionStatus;
 import com.localhub.agentaction.dto.AgentActionResponse;
 import com.localhub.agentaction.dto.PrepareAgentActionRequest;
 import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.common.response.ApiResponse;
 import jakarta.validation.Valid;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -38,10 +40,16 @@ public class AgentActionController {
     }
 
     @PostMapping("/{actionId}/confirm")
-    public ApiResponse<AgentActionResponse> confirm(@AuthenticationPrincipal Jwt jwt, @PathVariable String actionId) {
+    public ResponseEntity<ApiResponse<AgentActionResponse>> confirm(
+            @AuthenticationPrincipal Jwt jwt, @PathVariable String actionId) {
         long userId = Long.parseLong(jwt.getSubject());
         String authVersion = jwt.getClaimAsString("auth_version");
-        return ApiResponse.success(agentActionService.confirm(userId, actionId, authVersion));
+        AgentActionResponse action = agentActionService.confirm(userId, actionId, authVersion);
+        ApiResponse<AgentActionResponse> body = ApiResponse.success(action);
+        if (action.status() == AgentActionStatus.EXECUTING || action.status() == AgentActionStatus.UNKNOWN) {
+            return ResponseEntity.accepted().body(body);
+        }
+        return ResponseEntity.ok(body);
     }
 
     @PostMapping("/{actionId}/reject")

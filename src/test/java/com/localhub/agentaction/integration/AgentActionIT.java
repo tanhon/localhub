@@ -3,6 +3,10 @@ package com.localhub.agentaction.integration;
 import com.localhub.activitysession.mapper.ActivitySessionMapper;
 import com.localhub.auth.jwt.JwtTokenIssuer;
 import com.localhub.auth.service.TokenRevocationService;
+import com.localhub.hotreservation.domain.HotCommand.Kind;
+import com.localhub.hotreservation.dto.HotCommandRequest;
+import com.localhub.hotreservation.dto.HotCommandResponse;
+import com.localhub.hotreservation.service.HotReservationService;
 import com.localhub.user.domain.SystemRole;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +35,9 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -50,14 +57,23 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -89,7 +105,9 @@ class AgentActionIT {
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private SqlSessionFactory sqlSessionFactory;
     @Autowired private Clock clock;
+    @Autowired private PlatformTransactionManager transactionManager;
     @MockitoBean private TokenRevocationService tokenRevocationService;
+    @MockitoBean private HotReservationService hotReservationService;
 
     private long userId;
     private long otherUserId;
@@ -315,18 +333,130 @@ class AgentActionIT {
     }
 
     @Test
-    void confirmPersistsFailureWhenSessionSwitchesToHotMode() throws Exception {
+    void confirmCommitsHotRequestBeforeSubmittingWhenSessionSwitchesToHotMode() throws Exception {
         String bearer = bearer(userId, 0L);
         String actionId = prepareReserve(bearer, "hot-mode-confirm");
         switchToHotMode();
+        when(hotReservationService.submit(eq(sessionId), eq(userId), eq(0L), any(HotCommandRequest.class)))
+                .thenAnswer(call -> {
+                    HotCommandRequest command = call.getArgument(3);
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    assertEquals("EXECUTING", storedStatus(actionId));
+                    assertEquals(command.requestId(), storedHotRequestId(actionId));
+                    assertTrue(HotCommandRequest.validRequestId(command.requestId()));
+                    assertNotNull(storedConfirmedAt(actionId));
+                    return new HotCommandResponse(command.requestId(), "ACCEPTED", null, null);
+                });
 
-        JsonNode snapshot = confirm(bearer, actionId);
+        JsonNode snapshot = confirm(bearer, actionId, 202);
 
         assertEquals(actionId, snapshot.path("actionId").asString());
-        assertPersistedFailure(snapshot);
-        assertTrue(snapshot.path("error").path("message").asString().contains("热点模式"));
+        assertEquals("EXECUTING", snapshot.path("status").asString());
+        assertPersistedConfirmation(snapshot);
+        verify(hotReservationService).submit(sessionId, userId, 0L,
+                new HotCommandRequest(storedHotRequestId(actionId), Kind.RESERVE, null));
+        assertFalse(snapshot.has("hotRequestId"));
         assertEquals(0, orderCount());
         assertEquals(2, remainingCapacity());
+    }
+
+    @Test
+    void confirmRechecksModeAfterWaitingForSessionLock() throws Exception {
+        String bearer = bearer(userId, 0L);
+        String actionId = prepareReserve(bearer, "hot-mode-during-confirm");
+        jdbc.update("INSERT INTO hot_session_control (session_id, phase) VALUES (?, 'PENDING')", sessionId);
+        acceptHotSubmission();
+
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var confirming = new TransactionTemplate(transactionManager).execute(tx -> {
+                jdbc.queryForObject("SELECT id FROM activity_session WHERE id = ? FOR UPDATE", Long.class, sessionId);
+                var waiting = executor.submit(() -> confirm(bearer, actionId, 202));
+                awaitSessionLockWait();
+                jdbc.update("UPDATE hot_session_control SET phase = 'READY' WHERE session_id = ?", sessionId);
+                return waiting;
+            });
+            assertEquals("EXECUTING", confirming.get(10, TimeUnit.SECONDS).path("status").asString());
+        }
+
+        verify(hotReservationService).submit(sessionId, userId, 0L,
+                new HotCommandRequest(storedHotRequestId(actionId), Kind.RESERVE, null));
+        assertEquals(0, orderCount());
+        assertEquals(2, remainingCapacity());
+    }
+
+    @Test
+    void getSettlesTerminalResultBeforeConcurrentConfirmWriteback() throws Exception {
+        String bearer = bearer(userId, 0L);
+        switchToHotMode();
+        String actionId = prepareReserve(bearer, "hot-get-wins");
+        var submitting = new CountDownLatch(1);
+        var getSettled = new CountDownLatch(1);
+        when(hotReservationService.submit(eq(sessionId), eq(userId), eq(0L), any(HotCommandRequest.class)))
+                .thenAnswer(call -> {
+                    HotCommandRequest command = call.getArgument(3);
+                    submitting.countDown();
+                    assertTrue(getSettled.await(10, TimeUnit.SECONDS));
+                    return new HotCommandResponse(command.requestId(), "ACCEPTED", null, null);
+                });
+        when(hotReservationService.query(eq(sessionId), eq(userId), any(String.class)))
+                .thenAnswer(call -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    return new HotCommandResponse(call.getArgument(2), "SUCCEEDED", 123L, null);
+                });
+
+        JsonNode settled;
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var confirming = executor.submit(() -> confirm(bearer, actionId));
+            try {
+                assertTrue(submitting.await(10, TimeUnit.SECONDS));
+                settled = readAction(bearer, actionId);
+                assertEquals("SUCCEEDED", settled.path("status").asString());
+                assertEquals(123L, settled.path("result").path("reservationOrderId").asLong());
+                assertPersistedConfirmation(settled);
+            } finally {
+                getSettled.countDown();
+            }
+            assertEquals(settled, confirming.get(10, TimeUnit.SECONDS));
+        }
+        assertEquals(settled, readAction(bearer, actionId));
+        verify(hotReservationService).query(sessionId, userId, storedHotRequestId(actionId));
+    }
+
+    @Test
+    void getExposesUnknownAfterInterruptionAndConfirmRetriesSavedRequestAfterExpiry() throws Exception {
+        String bearer = bearer(userId, 0L);
+        switchToHotMode();
+        String actionId = prepareReserve(bearer, "hot-confirm-interrupted");
+        var interruption = new AssertionError("模拟提交前进程中断");
+        when(hotReservationService.submit(eq(sessionId), eq(userId), eq(0L), any(HotCommandRequest.class)))
+                .thenThrow(interruption)
+                .thenAnswer(call -> {
+                    HotCommandRequest command = call.getArgument(3);
+                    return new HotCommandResponse(command.requestId(), "ACCEPTED", null, null);
+                });
+
+        mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().isInternalServerError())
+                .andExpect(result -> assertEquals(interruption, result.getResolvedException().getCause()));
+        assertEquals("EXECUTING", storedStatus(actionId));
+        String requestId = storedHotRequestId(actionId);
+        assertTrue(HotCommandRequest.validRequestId(requestId));
+        var confirmedAt = storedConfirmedAt(actionId);
+
+        when(hotReservationService.query(sessionId, userId, requestId))
+                .thenReturn(new HotCommandResponse(requestId, "UNKNOWN", null, null));
+        var committed = jdbc.queryForMap("SELECT * FROM agent_action WHERE id = ?", actionId);
+        assertEquals("UNKNOWN", readAction(bearer, actionId).path("status").asString());
+        assertEquals(committed, jdbc.queryForMap("SELECT * FROM agent_action WHERE id = ?", actionId));
+        verify(hotReservationService).submit(sessionId, userId, 0L,
+                new HotCommandRequest(requestId, Kind.RESERVE, null));
+
+        jdbc.update("UPDATE agent_action SET expires_at = created_at WHERE id = ?", actionId);
+        assertEquals("EXECUTING", confirm(bearer, actionId, 202).path("status").asString());
+        assertEquals(requestId, storedHotRequestId(actionId));
+        assertEquals(confirmedAt, storedConfirmedAt(actionId));
+        verify(hotReservationService, times(2)).submit(sessionId, userId, 0L,
+                new HotCommandRequest(requestId, Kind.RESERVE, null));
     }
 
     @Test
@@ -365,7 +495,7 @@ class AgentActionIT {
     }
 
     @Test
-    void staleJwtCannotPersistFailureWhenSessionSwitchesToHotMode() throws Exception {
+    void staleJwtCannotStartHotReservationWhenSessionSwitchesToHotMode() throws Exception {
         String staleBearer = bearer(userId, 0L);
         String actionId = prepareReserve(staleBearer, "stale-hot-confirm");
         switchToHotMode();
@@ -375,6 +505,8 @@ class AgentActionIT {
 
         assertEquals("PENDING", storedStatus(actionId));
         assertNull(storedConfirmedAt(actionId));
+        assertNull(storedHotRequestId(actionId));
+        verifyNoInteractions(hotReservationService);
         assertEquals(0, orderCount());
         assertEquals(2, remainingCapacity());
     }
@@ -494,22 +626,25 @@ class AgentActionIT {
     }
 
     @Test
-    void waitlistConfirmPersistsFailureWhenSessionSwitchesToHotMode() throws Exception {
+    void waitlistConfirmSubmitsJoinWhenSessionSwitchesToHotMode() throws Exception {
         jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
         String bearer = bearer(userId, 0L);
         String actionId = prepareWaitlist(bearer, "hot-mode-waitlist-confirm");
         switchToHotMode();
+        acceptHotSubmission();
 
-        JsonNode snapshot = confirm(bearer, actionId);
+        JsonNode snapshot = confirm(bearer, actionId, 202);
 
-        assertPersistedFailure(snapshot);
-        assertTrue(snapshot.path("error").path("message").asString().contains("热点模式"));
+        assertEquals("EXECUTING", snapshot.path("status").asString());
+        assertPersistedConfirmation(snapshot);
+        verify(hotReservationService).submit(sessionId, userId, 0L,
+                new HotCommandRequest(storedHotRequestId(actionId), Kind.JOIN_WAITLIST, null));
         assertEquals(0, waitlistCount());
         assertEquals(0, orderCount());
     }
 
     @Test
-    void staleJwtCannotPersistWaitlistFailureWhenSessionSwitchesToHotMode() throws Exception {
+    void staleJwtCannotStartHotWaitlistJoinWhenSessionSwitchesToHotMode() throws Exception {
         jdbc.update("UPDATE activity_session SET remaining_capacity = 0 WHERE id = ?", sessionId);
         String staleBearer = bearer(userId, 0L);
         String actionId = prepareWaitlist(staleBearer, "stale-hot-waitlist-confirm");
@@ -520,6 +655,8 @@ class AgentActionIT {
 
         assertEquals("PENDING", storedStatus(actionId));
         assertNull(storedConfirmedAt(actionId));
+        assertNull(storedHotRequestId(actionId));
+        verifyNoInteractions(hotReservationService);
         assertEquals(0, waitlistCount());
         assertEquals(0, orderCount());
     }
@@ -621,7 +758,19 @@ class AgentActionIT {
     }
 
     private JsonNode confirm(String bearer, String actionId) throws Exception {
+        return confirm(bearer, actionId, 200);
+    }
+
+    private JsonNode confirm(String bearer, String actionId, int httpStatus) throws Exception {
         var response = mvc.perform(confirmRequest(bearer, actionId))
+                .andExpect(status().is(httpStatus))
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).path("data");
+    }
+
+    private JsonNode readAction(String bearer, String actionId) throws Exception {
+        var response = mvc.perform(get(PATH + "/{actionId}", actionId).header(HttpHeaders.AUTHORIZATION, bearer))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andReturn().getResponse();
@@ -702,6 +851,10 @@ class AgentActionIT {
         return jdbc.queryForObject("SELECT confirmed_at FROM agent_action WHERE id = ?", LocalDateTime.class, actionId);
     }
 
+    private String storedHotRequestId(String actionId) {
+        return jdbc.queryForObject("SELECT hot_request_id FROM agent_action WHERE id = ?", String.class, actionId);
+    }
+
     private int orderCount() {
         return jdbc.queryForObject("SELECT COUNT(*) FROM reservation_order WHERE session_id = ?", Integer.class, sessionId);
     }
@@ -722,6 +875,29 @@ class AgentActionIT {
 
     private void switchToHotMode() {
         jdbc.update("INSERT INTO hot_session_control (session_id, phase) VALUES (?, 'READY')", sessionId);
+    }
+
+    private void acceptHotSubmission() {
+        when(hotReservationService.submit(eq(sessionId), eq(userId), eq(0L), any(HotCommandRequest.class)))
+                .thenAnswer(call -> new HotCommandResponse(
+                        call.<HotCommandRequest>getArgument(3).requestId(), "ACCEPTED", null, null));
+    }
+
+    private void awaitSessionLockWait() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.threads t ON t.thread_id = w.blocking_thread_id
+                        WHERE t.processlist_id = CONNECTION_ID()
+                    )
+                    """, Boolean.class))) {
+                return;
+            }
+            assertDoesNotThrow(() -> Thread.sleep(10));
+        }
+        throw new AssertionError("确认请求未等待场次锁");
     }
 
     private String storedStatus(String actionId) {

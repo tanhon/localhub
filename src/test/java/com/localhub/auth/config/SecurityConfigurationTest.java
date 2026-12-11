@@ -7,6 +7,9 @@ import com.localhub.auth.controller.AuthController;
 import com.localhub.activity.controller.AdminActivityController;
 import com.localhub.activity.service.ActivityService;
 import com.localhub.agentaction.controller.AgentActionController;
+import com.localhub.agentaction.domain.AgentActionStatus;
+import com.localhub.agentaction.domain.AgentActionType;
+import com.localhub.agentaction.dto.AgentActionResponse;
 import com.localhub.agentaction.service.AgentActionService;
 import com.localhub.auth.dto.LoginResponse;
 import com.localhub.auth.service.AuthService;
@@ -458,6 +461,10 @@ class SecurityConfigurationTest {
     @Test
     void agentActionConfirmUsesTransactionalDecoder() throws Exception {
         String token = sign(jwtEncoder, claims().claim("auth_version", "19"));
+        when(agentActionService.confirm(7L, ACTION_ID, "19"))
+                .thenReturn(new AgentActionResponse(
+                        ACTION_ID, AgentActionType.RESERVE, 100L, null,
+                        AgentActionStatus.SUCCEEDED, null, null, null, null, null, null));
 
         mockMvc.perform(post("/api/agent-actions/{actionId}/confirm", ACTION_ID)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))

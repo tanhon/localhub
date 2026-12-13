@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any, Literal, Protocol
@@ -35,6 +36,19 @@ ARG_ERROR_CODES = frozenset({"INVALID_TOOL_ARGUMENTS", "UNKNOWN_TOOL"})
 TOOL_LIMIT_ANSWER = "本轮查询已达到工具调用轮数上限，请缩小查询条件或指定一个具体活动。"
 ARG_RETRY_EXHAUSTED_ANSWER = "当前查询条件存在格式或范围问题，请核对日期、活动或记录信息后重新说明。"
 TOOL_DEFINITIONS = [*READ_TOOL_DEFINITIONS, *ACTION_TOOL_DEFINITIONS, *RULE_TOOL_DEFINITIONS]
+_UNGROUNDED_RULE_CLAIM_RE = re.compile(
+    r"(?:我?已(?:经)?(?:查询|查证|检索|核对|查阅)[^。！？\n]{0,20}(?:平台|公开|站内|相关)?(?:规则|条款|政策|说明))"
+    r"|(?:(?:现有|当前|平台)(?:公开|站内)?规则(?:库)?(?:中)?未(?:规定|涵盖|提及|包含|收录))"
+    r"|(?:未(?:在|从)[^。！？\n]{0,12}(?:公开|平台|站内)?规则(?:库)?(?:中)?(?:查到|找到|检索到|规定|涵盖))"
+    r"|(?:(?:公开|平台|站内)规则(?:库)?暂时无法连接)"
+)
+_EXPLICIT_RULE_QUERY_RE = re.compile(
+    r"(?:(?:站内|平台|公开|活动|预约|取消|候补|转正|确认卡|签到|退改|账号)[^。！？\n]{0,12}(?:规则|条款|细则|规定|政策|说明|有效期))"
+    r"|(?:条款(?:编号)?\s*[A-Za-z0-9_-]{3,})"
+)
+_OUT_OF_SCOPE_REFUSAL_RE = re.compile(
+    r"(?:超出|不属于)[^。！？\n]{0,15}(?:LocalHub|平台)?[^。！？\n]{0,10}(?:服务范围|支持范围)"
+)
 
 # 大模型最小接口协议，有 bind_tools 这个方法就算实现了这个接口
 class ChatModel(Protocol):
@@ -69,6 +83,8 @@ def prepare_context(state: AgentState, config: RunnableConfig | None = None) -> 
         "tool_retry_exhausted": False,
         "degraded_reason": None,
         "turn_has_tool_success": False,
+        "turn_rule_search_called": False,
+        "turn_rule_grounding_retried": False,
         "turn_activity_cards": [],
         "turn_citations": [],
         "turn_confirmation_card": None,
@@ -189,6 +205,113 @@ def _shanghai_iso(local_time: str) -> str:
     
     return timestamp.replace(tzinfo=SHANGHAI_TIMEZONE).isoformat()
 
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=SHANGHAI_TIMEZONE)
+    return parsed
+
+
+def _to_shanghai_display(value: Any) -> tuple[str | None, str | None]:
+    parsed = _parse_iso_datetime(value)
+    if parsed is None:
+        return None, None
+    local_dt = parsed.astimezone(SHANGHAI_TIMEZONE)
+    return local_dt.isoformat(), local_dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _format_action_tool_result_for_model(result: dict[str, Any]) -> dict[str, Any]:
+    """将操作工具结果中的 UTC 时间转为北京时间并补充权威有效时长，避免模型误报 UTC 或编造有效期。"""
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return result
+    model_data = dict(data)
+    for key in ("createdAt", "expiresAt", "confirmedAt"):
+        iso_val, _ = _to_shanghai_display(model_data.get(key))
+        if iso_val is not None:
+            model_data[key] = iso_val
+    card = model_data.get("card")
+    starts_hm = ends_hm = None
+    if isinstance(card, dict):
+        model_card = dict(card)
+        starts_iso, starts_hm = _to_shanghai_display(model_card.get("startsAt"))
+        ends_iso, ends_hm = _to_shanghai_display(model_card.get("endsAt"))
+        if starts_iso is not None:
+            model_card["startsAt"] = starts_iso
+        if ends_iso is not None:
+            model_card["endsAt"] = ends_iso
+        model_data["card"] = model_card
+
+    created_dt = _parse_iso_datetime(data.get("createdAt"))
+    expires_dt = _parse_iso_datetime(data.get("expiresAt"))
+    _, expires_hm = _to_shanghai_display(data.get("expiresAt"))
+    notices: list[str] = []
+    if starts_hm and ends_hm:
+        end_part = ends_hm[11:] if starts_hm[:10] == ends_hm[:10] else ends_hm
+        notices.append(f"场次时间（北京时间）：{starts_hm} - {end_part}")
+    if created_dt is not None and expires_dt is not None:
+        valid_seconds = round((expires_dt - created_dt).total_seconds())
+        if valid_seconds > 0:
+            valid_minutes = max(1, round(valid_seconds / 60))
+            model_data["validDurationMinutes"] = valid_minutes
+            expiry_suffix = f"（截止 {expires_hm} 北京时间）" if expires_hm else ""
+            notices.append(f"确认卡片有效期：{valid_minutes} 分钟{expiry_suffix}")
+    elif expires_hm:
+        notices.append(f"确认卡片截止时间（北京时间）：{expires_hm}")
+    if notices:
+        model_data["displayTimeNotice"] = (
+            "；".join(notices) + "。回复用户时请直接复述以上北京时间与有效分钟数，切勿自行换算或改写为其他时长。"
+        )
+    return {**result, "data": model_data}
+
+
+def _latest_human_query(messages: list[AnyMessage]) -> str:
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage) and isinstance(message.content, str):
+            text = message.content.strip()
+            if text:
+                return text
+    return ""
+
+
+def _forced_rule_search_query(
+    state: AgentState,
+    reply: AIMessage,
+    runtime: AgentRuntimeContext | None,
+) -> str | None:
+    """拦截未调用 search_rules 却声称已查证/跳过规则检索的回答，强制触发一次真实规则检索。"""
+    if (
+        runtime is None
+        or runtime.rule_searcher is None
+        or state.get("turn_rule_search_called")
+        or state.get("turn_rule_grounding_retried")
+        or state.get("tool_retry_exhausted")
+        or state.get("degraded_reason")
+        or state.get("tool_rounds", 0) >= MAX_TOOL_ROUNDS
+        or reply.tool_calls
+        or reply.invalid_tool_calls
+    ):
+        return None
+    user_query = _latest_human_query(state["messages"])
+    if not user_query:
+        return None
+    answer_text = reply.text.strip()
+    if _UNGROUNDED_RULE_CLAIM_RE.search(answer_text):
+        return user_query[:200]
+    if (
+        not state.get("turn_has_tool_success")
+        and _EXPLICIT_RULE_QUERY_RE.search(user_query)
+        and not _OUT_OF_SCOPE_REFUSAL_RE.search(answer_text)
+    ):
+        return user_query[:200]
+    return None
+
 # 调用工具
 async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
     node_started = perf_counter()
@@ -204,6 +327,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
 
     updates: dict[str, Any] = {"tool_rounds": state["tool_rounds"] + 1}
     rule_turn_budget_remaining = state["rule_turn_budget_remaining"]
+    turn_rule_search_called = bool(state.get("turn_rule_search_called"))
     tool_messages = []
     # 多次查看活动详情，转为字典以实现覆盖旧卡片和卡片去重
     turn_cards = {card["sessionId"]: card for card in state["turn_activity_cards"]}
@@ -245,6 +369,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                         verified_reservations=verified_reservations, verified_waitlists=verified_waitlists,
                     )
                 elif name in RULE_TOOLS:
+                    turn_rule_search_called = True
                     started = perf_counter()
                     result, retrieval_trace = await execute_rule_tool_with_trace(
                         name, args, runtime, remaining_turn_budget=rule_turn_budget_remaining,
@@ -303,8 +428,13 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                     trace.self_corrections += 1
                 trace.record_tool(name, args, tool_started, status="success", is_retry=is_retry, retrieval=retrieval_trace)
 
+        tool_payload = (
+            _format_action_tool_result_for_model(result)
+            if name in ACTION_TOOLS and "data" in result
+            else result
+        )
         tool_messages.append(ToolMessage(
-            content=json.dumps(result, ensure_ascii=False),
+            content=json.dumps(tool_payload, ensure_ascii=False),
             name=name,
             tool_call_id=call["id"],
             status="error" if "error" in result else "success",
@@ -396,6 +526,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
     updates["tool_arg_error_counts"] = prev_arg_counts
     updates["tool_retry_exhausted"] = tool_retry_exhausted
     updates["turn_has_tool_success"] = turn_has_tool_success
+    updates["turn_rule_search_called"] = turn_rule_search_called
     updates["turn_activity_cards"] = list(turn_cards.values())
     updates["turn_citations"] = list(turn_citations.values())
     updates["turn_confirmation_card"] = confirmation_card
@@ -542,6 +673,20 @@ def build_agent_graph(
                 if state.get("tool_retry_exhausted") and (reply.tool_calls or reply.invalid_tool_calls):
                     plain_text = reply.text.strip() or ARG_RETRY_EXHAUSTED_ANSWER
                     return {"messages": [AIMessage(id=str(uuid4()), content=plain_text)]}
+                forced_query = _forced_rule_search_query(state, reply, runtime)
+                if forced_query is not None:
+                    forced_call = AIMessage(
+                        content="",
+                        tool_calls=[{
+                            "id": f"call_{uuid4().hex}",
+                            "name": "search_rules",
+                            "args": {"query": forced_query},
+                        }],
+                    )
+                    return {
+                        "messages": [_model_reply_for_checkpoint(forced_call, state["messages"])],
+                        "turn_rule_grounding_retried": True,
+                    }
                 return {"messages": [_model_reply_for_checkpoint(reply, state["messages"])]}
             except AgentModelError:
                 if trace is not None:

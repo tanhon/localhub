@@ -99,6 +99,8 @@ class AgentState(TypedDict):
     tool_retry_exhausted: bool
     degraded_reason: str | None
     turn_has_tool_success: bool
+    turn_rule_search_called: bool
+    turn_rule_grounding_retried: bool
     turn_activity_cards: list[ActivityCard]
     turn_citations: list[Citation]
     turn_confirmation_card: ConfirmationCard | None

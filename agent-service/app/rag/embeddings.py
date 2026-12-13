@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator, Sequence
 from math import isfinite
 from typing import Protocol, Self
@@ -14,6 +15,10 @@ EMBEDDING_BATCH_SIZE = 10
 class EmbeddingError(RuntimeError):
     """嵌入服务出现安全错误"""
 
+    def __init__(self, message: str, reason: str = "EMBEDDING_UPSTREAM_ERROR") -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 class EmbeddingClient(Protocol):
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
@@ -25,20 +30,20 @@ class EmbeddingClient(Protocol):
 class _DashScopeEndpoint:
     def __init__(self, settings: Settings) -> None:
         if settings.dashscope_base_url is None or not settings.dashscope_api_key:
-            raise EmbeddingError("请先配置 DASHSCOPE_BASE_URL 和 DASHSCOPE_API_KEY")
+            raise EmbeddingError("请先配置 DASHSCOPE_BASE_URL 和 DASHSCOPE_API_KEY", "EMBEDDING_NOT_CONFIGURED")
         self._url = f"{str(settings.dashscope_base_url).rstrip('/')}/embeddings"
         self._model = settings.embedding_model
         self._api_key = settings.dashscope_api_key
         self._timeout = settings.llm_timeout_seconds
 
     def build_request(
-        self, client: httpx.Client | httpx.AsyncClient, batch: list[str]
+        self, client: httpx.Client | httpx.AsyncClient, batch: list[str], timeout_seconds: float | None = None,
     ) -> httpx.Request:
         return client.build_request(
             "POST",
             self._url,
             headers={"Authorization": f"Bearer {self._api_key.get_secret_value()}"},
-            timeout=self._timeout,
+            timeout=self._timeout if timeout_seconds is None else timeout_seconds,
             json={
                 "model": self._model,
                 "input": batch,
@@ -55,7 +60,10 @@ def _batches(texts: Sequence[str]) -> Iterator[list[str]]:
 # 响应体检查
 def _read_embeddings(response: httpx.Response, expected_count: int) -> list[list[float]]:
     if not response.is_success:
-        raise EmbeddingError(f"百炼向量接口请求失败（HTTP {response.status_code}）")
+        reason = {
+            401: "EMBEDDING_AUTH_ERROR", 403: "EMBEDDING_AUTH_ERROR", 429: "EMBEDDING_RATE_LIMITED",
+        }.get(response.status_code, "EMBEDDING_UPSTREAM_ERROR")
+        raise EmbeddingError(f"百炼向量接口请求失败（HTTP {response.status_code}）", reason)
    
     try:
         data = response.json()["data"]
@@ -81,7 +89,9 @@ def _read_embeddings(response: httpx.Response, expected_count: int) -> list[list
             vectors.append(vector)
         return vectors
     except (KeyError, TypeError, ValueError, OverflowError):
-        raise EmbeddingError(f"百炼向量接口响应格式无效（HTTP {response.status_code}）") from None
+        raise EmbeddingError(
+            f"百炼向量接口响应格式无效（HTTP {response.status_code}）", "EMBEDDING_INVALID_RESPONSE",
+        ) from None
 
 
 # 同步版给 CLI 脚本使用
@@ -155,17 +165,21 @@ class AsyncDashScopeEmbeddingClient:
         if self._owns_client:
             await self._client.aclose()
 
+    async def _embed_batch(self, batch: list[str], timeout_seconds: float | None = None) -> list[list[float]]:
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                response = await self._client.send(self._endpoint.build_request(self._client, batch, timeout_seconds))
+        except (TimeoutError, httpx.TimeoutException):
+            raise EmbeddingError("百炼向量接口请求超时", "EMBEDDING_TIMEOUT") from None
+        except httpx.RequestError:
+            raise EmbeddingError("百炼向量接口请求失败") from None
+        return _read_embeddings(response, len(batch))
+
     async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         vectors = []
         for batch in _batches(texts):
-            try:
-                response = await self._client.send(self._endpoint.build_request(self._client, batch))
-            except httpx.TimeoutException:
-                raise EmbeddingError("百炼向量接口请求超时") from None
-            except httpx.RequestError:
-                raise EmbeddingError("百炼向量接口请求失败") from None
-            vectors.extend(_read_embeddings(response, len(batch)))
+            vectors.extend(await self._embed_batch(batch))
         return vectors
 
-    async def embed_query(self, text: str) -> list[float]:
-        return (await self.embed_documents([text]))[0]
+    async def embed_query(self, text: str, timeout_seconds: float | None = None) -> list[float]:
+        return (await self._embed_batch([text], timeout_seconds))[0]

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any, Literal, Protocol
@@ -17,15 +18,16 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimi
 from app.agent.output_guard import sanitize_user_facing_answer
 from app.agent.prompts import SHANGHAI_TIMEZONE, build_recent_actions_anchor, build_system_message
 from app.agent.state import ActivityCard, AgentRuntimeContext, AgentState, Citation, ConfirmationCard
-from app.agent.trace import TraceCollector, sanitize_tool_name
+from app.agent.trace import TraceCollector, sanitize_retrieval, sanitize_tool_name
 from app.clients.localhub import LocalHubApiError
 from app.config import Settings
 from app.tools.action_tools import ACTION_TOOL_DEFINITIONS, ACTION_TOOLS, execute_action_tool
 from app.tools.read_tools import TOOL_DEFINITIONS as READ_TOOL_DEFINITIONS
 from app.tools.read_tools import execute_read_tool
-from app.tools.rule_tools import RULE_TOOL_DEFINITIONS, RULE_TOOLS, execute_rule_tool
+from app.tools.rule_tools import RULE_TOOL_DEFINITIONS, RULE_TOOLS, execute_rule_tool_with_trace
 
 
+logger = logging.getLogger(__name__)
 MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS_PER_ROUND = 10
 MODEL_MESSAGE_LIMIT = 12
@@ -201,6 +203,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
     if not isinstance(latest, AIMessage): return {}
 
     updates: dict[str, Any] = {"tool_rounds": state["tool_rounds"] + 1}
+    rule_turn_budget_remaining = state["rule_turn_budget_remaining"]
     tool_messages = []
     # 多次查看活动详情，转为字典以实现覆盖旧卡片和卡片去重
     turn_cards = {card["sessionId"]: card for card in state["turn_activity_cards"]}
@@ -220,6 +223,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
         tool_bucket = sanitize_tool_name(name)
         is_retry = prev_arg_counts.get(tool_bucket, 0) > 0
         tool_started = perf_counter()
+        retrieval_trace = None
         result: dict[str, Any]
         if index >= MAX_TOOL_CALLS_PER_ROUND:
             result = {"error": {
@@ -241,7 +245,16 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                         verified_reservations=verified_reservations, verified_waitlists=verified_waitlists,
                     )
                 elif name in RULE_TOOLS:
-                    result = await execute_rule_tool(name, args, runtime)
+                    started = perf_counter()
+                    result, retrieval_trace = await execute_rule_tool_with_trace(
+                        name, args, runtime, remaining_turn_budget=rule_turn_budget_remaining,
+                    )
+                    rule_turn_budget_remaining = max(0.0, rule_turn_budget_remaining - (perf_counter() - started))
+                    updates["rule_turn_budget_remaining"] = rule_turn_budget_remaining
+                    if retrieval_trace is not None:
+                        logger.info("search_rules", extra={
+                            "queryLength": len(args["query"]), "retrieval": sanitize_retrieval(retrieval_trace),
+                        })
                 else:
                     result = await execute_read_tool(name, args, runtime)
             except LocalHubApiError as error:
@@ -280,14 +293,15 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
                     }}
             if trace is not None:
                 trace.record_tool(
-                    name, args, tool_started, status="error", error_code=error_code, is_retry=is_retry
+                    name, args, tool_started, status="error", error_code=error_code, is_retry=is_retry,
+                    retrieval=retrieval_trace,
                 )
         else:
             turn_has_tool_success = True
             if trace is not None:
                 if is_retry:
                     trace.self_corrections += 1
-                trace.record_tool(name, args, tool_started, status="success", is_retry=is_retry)
+                trace.record_tool(name, args, tool_started, status="success", is_retry=is_retry, retrieval=retrieval_trace)
 
         tool_messages.append(ToolMessage(
             content=json.dumps(result, ensure_ascii=False),
@@ -459,6 +473,9 @@ def build_agent_graph(
     raw_model: Any = None
     bound_model: Runnable | None = None
 
+    def prepare_turn(state: AgentState, config: RunnableConfig) -> dict:
+        return {**prepare_context(state, config), "rule_turn_budget_remaining": settings.rule_turn_budget_seconds}
+
     async def call_model(state: AgentState, config: RunnableConfig | None = None) -> dict:
         nonlocal raw_model, bound_model  # 内部函数想修改外层函数的局部变量时必须声明 nonlocal
         node_started = perf_counter()
@@ -572,7 +589,7 @@ def build_agent_graph(
 # 每个节点都是一个接收当前状态作为输入、并返回一个更新后的状态作为输出的 Python 函数。节点是执行具体工作的单元。
 # 边负责连接节点，定义工作流的方向。
     graph = StateGraph(AgentState)
-    graph.add_node("prepare_context", prepare_context)
+    graph.add_node("prepare_context", prepare_turn)
     graph.add_node("call_model", call_model)
     graph.add_node("run_tools", run_tools)
     graph.add_node("finalize_response", finalize_response)

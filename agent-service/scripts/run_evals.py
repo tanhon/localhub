@@ -15,7 +15,7 @@ if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
 from app.config import Settings
-from app.rag import AsyncRulesRetriever
+from app.rag import HybridRulesRetriever
 from evals.runner import CaseExecutionDetail, format_markdown_report, run_eval_suite
 from evals.schema import EvalCase, EvalSplit, load_eval_cases
 
@@ -120,7 +120,7 @@ async def _run_async(args: argparse.Namespace) -> int:
         raise SystemExit("缺少 DASHSCOPE_BASE_URL 或 DASHSCOPE_API_KEY，请先检查 agent-service/.env。")
 
     cases = select_cases(args.split, args.case_ids)
-    retriever = AsyncRulesRetriever(settings)
+    retriever = HybridRulesRetriever(settings)
 
     def _on_progress(done: int, total: int, detail: CaseExecutionDetail) -> None:
         if detail.case.split == "heldout" and not args.reveal_heldout:

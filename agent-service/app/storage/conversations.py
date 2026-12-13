@@ -12,7 +12,7 @@ import anyio
 
 
 from app.agent.title_generator import fallback_conversation_title
-from app.agent.trace import TurnTrace
+from app.agent.trace import TurnTrace, sanitize_retrieval
 
 
 MessageRole = Literal["user", "assistant"]
@@ -482,6 +482,11 @@ class ConversationStore:
                 try:
                     parsed: TurnTrace = json.loads(row["trace_json"])
                     if isinstance(parsed, dict):
+                        for tool in parsed.get("tools", []):
+                            if isinstance(tool, dict) and "retrieval" in tool:
+                                safe = sanitize_retrieval(tool.pop("retrieval"))
+                                if tool.get("name") == "search_rules" and safe is not None:
+                                    tool["retrieval"] = safe
                         traces.append(parsed)
                 except ValueError:
                     continue

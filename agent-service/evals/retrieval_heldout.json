@@ -1,0 +1,924 @@
+[
+  {
+    "case_id": "ret-heldout-001",
+    "split": "heldout",
+    "family_id": "reserve_open_instant",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "普通场次预约开始时间是上午九点，正好九点整是否已进入预约开放窗口？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-002",
+    "split": "heldout",
+    "family_id": "queue_priority",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "已有等待中的候补队列，页面刚放出 1 个名额，普通预约入口能直接下单吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#已有候补队列时不能直接预约"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "reserve_vs_waitlist_queue"
+  },
+  {
+    "case_id": "ret-heldout-003",
+    "split": "heldout",
+    "family_id": "reserve_release",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "一笔已确认预约取消成功后，订单状态变为什么，恢复几个可预约名额？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#取消已确认预约的条件与结果"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "cancel_reserve_vs_leave_waitlist"
+  },
+  {
+    "case_id": "ret-heldout-004",
+    "split": "heldout",
+    "family_id": "leave_capacity",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "等待中的候补退出后会恢复 1 个名额吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "cancel_reserve_vs_leave_waitlist"
+  },
+  {
+    "case_id": "ret-heldout-005",
+    "split": "heldout",
+    "family_id": "promoted_exit",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "候补已经转正为成功，想放弃名额该撤销候补记录还是取消关联订单？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "leave_waitlist_vs_promoted_cancel"
+  },
+  {
+    "case_id": "ret-heldout-006",
+    "split": "heldout",
+    "family_id": "change_cutoff",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "场次改期后，已确认预约的取消边界按原预约截止时间还是新的举办日期算？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#活动变更后的取消边界"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "activity_change_vs_cancel_deadline"
+  },
+  {
+    "case_id": "ret-heldout-007",
+    "split": "heldout",
+    "family_id": "change_audience",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "场次已经开始但还没结束，管理员修改活动标题，持有已确认预约的人还能收到变更通知吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "change_notify_targets_vs_personal_notify"
+  },
+  {
+    "case_id": "ret-heldout-008",
+    "split": "heldout",
+    "family_id": "notice_merge",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "同一次活动变更涉及本人三个场次，站内通知是合并生成 1 条还是逐场发送？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#个人通知查询与已读状态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "change_notify_targets_vs_personal_notify"
+  },
+  {
+    "case_id": "ret-heldout-009",
+    "split": "heldout",
+    "family_id": "card_ttl",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "待确认卡片的默认有效期是 300 秒吗？到期后还能点拒绝吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "card_ttl_vs_confirm_timeout_recovery"
+  },
+  {
+    "case_id": "ret-heldout-010",
+    "split": "heldout",
+    "family_id": "confirm_recovery",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "点击确认后请求超时，刷新能查到卡片最新状态吗？重复确认会不会创建两笔订单？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认超时或断网后的查单恢复"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "card_ttl_vs_confirm_timeout_recovery"
+  },
+  {
+    "case_id": "ret-heldout-011",
+    "split": "heldout",
+    "family_id": "auto_promotion",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "预约窗口内有了可用名额，候补按什么顺序自动转正？成功后会关联预约订单号吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "waitlist_auto_promote_vs_no_auto_switch"
+  },
+  {
+    "case_id": "ret-heldout-012",
+    "split": "heldout",
+    "family_id": "failed_intent",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "普通预约确认失败时，原卡片会自动切换为申请候补吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#预约失败与候补失败互不自动切换"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "waitlist_auto_promote_vs_no_auto_switch"
+  },
+  {
+    "case_id": "ret-heldout-013",
+    "split": "heldout",
+    "family_id": "queue_expiry",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "到达预约截止时间时，等待中的候补是否还参与转正，最终标记为什么状态？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补失效与过期"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-014",
+    "split": "heldout",
+    "family_id": "hot_entry",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "热点模式开启后，申请候补也必须走热门场次专属通道吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#热门场次专属通道的申请方式"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-015",
+    "split": "heldout",
+    "family_id": "public_empty_detail",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "朋友发来的展览链接还能看到介绍，下面却一场都没有，为什么在大厅里也搜不到它？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#公开活动与可见场次范围"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-016",
+    "split": "heldout",
+    "family_id": "confirm_recheck",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "小助手刚才明明说还有座，等我按下去却说没了，算我点的那一刻还是看先前那张单子？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片的作用与名额规则"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-017",
+    "split": "heldout",
+    "family_id": "password_sessions",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我在手机上换了密码，平板和电脑上原来登着的号还能继续用吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-018",
+    "split": "heldout",
+    "family_id": "account_isolation",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我和爱人各有一个号，我登自己的能不能替她看一下排到哪儿了？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-019",
+    "split": "heldout",
+    "family_id": "reserve_open_instant",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "离开抢还差一秒，明明还剩一堆座位，我现在提交会被受理吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-020",
+    "split": "heldout",
+    "family_id": "queue_join_with_seats",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "屏幕上还有两个空位，不过前面有人在等，我也能跟着排吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#已有候补队列时不能直接预约",
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-021",
+    "split": "heldout",
+    "family_id": "queue_priority",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "有人刚把位置让出来，后来的能绕过排着的人先拿走吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#已有候补队列时不能直接预约"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "reserve_vs_waitlist_queue"
+  },
+  {
+    "case_id": "ret-heldout-022",
+    "split": "heldout",
+    "family_id": "leave_capacity",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我还没排到就走了，别人看到的空座数会跟着多一个吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "cancel_reserve_vs_leave_waitlist"
+  },
+  {
+    "case_id": "ret-heldout-023",
+    "split": "heldout",
+    "family_id": "promoted_exit",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "别人退的座已经补给我了，现在又不想去了，该去找哪张单子退？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "leave_waitlist_vs_promoted_cancel"
+  },
+  {
+    "case_id": "ret-heldout-024",
+    "split": "heldout",
+    "family_id": "change_cutoff",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "地方换了，原先说能退的日子也过了，离开场还早，我这张票能退掉吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#活动变更后的取消边界"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "activity_change_vs_cancel_deadline"
+  },
+  {
+    "case_id": "ret-heldout-025",
+    "split": "heldout",
+    "family_id": "card_ttl",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "助手给我发来一个要点头的小框，我去泡了十分钟茶才回来，现在还能按同意吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "card_ttl_vs_confirm_timeout_recovery"
+  },
+  {
+    "case_id": "ret-heldout-026",
+    "split": "heldout",
+    "family_id": "confirm_recovery",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "点完报名就没网了，我怕连按两下报出两份，怎么核实到底办成了没？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认超时或断网后的查单恢复"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "card_ttl_vs_confirm_timeout_recovery"
+  },
+  {
+    "case_id": "ret-heldout-027",
+    "split": "heldout",
+    "family_id": "failed_intent",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "本来想排个号，结果突然有空座，点了却没排上。助手会顺手替我订好吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#预约失败与候补失败互不自动切换"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "waitlist_auto_promote_vs_no_auto_switch"
+  },
+  {
+    "case_id": "ret-heldout-028",
+    "split": "heldout",
+    "family_id": "hot_entry",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "这场太抢手，平常用的两个报名按钮都不接单了，想去的话得换哪条路？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#热门场次专属通道的申请方式"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-029",
+    "split": "heldout",
+    "family_id": "reserve_and_queue",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "普通场次没人排队时，我要满足哪些条件才能预约？其他条件都满足但已经有人候补，还能直接订吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ],
+      [
+        "knowledge/reservation-rules.md#已有候补队列时不能直接预约"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "reserve_vs_waitlist_queue"
+  },
+  {
+    "case_id": "ret-heldout-030",
+    "split": "heldout",
+    "family_id": "release_comparison",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "我退掉已经订好的座位，朋友退出还没排到的候补，我们俩的操作各会让余量增加多少？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#取消已确认预约的条件与结果"
+      ],
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "cancel_reserve_vs_leave_waitlist"
+  },
+  {
+    "case_id": "ret-heldout-031",
+    "split": "heldout",
+    "family_id": "exit_comparison",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "排队时能随时撤回吗？如果已经补上了，取消关联预约又要满足哪些条件？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#主动退出候补"
+      ],
+      [
+        "knowledge/reservation-rules.md#取消已确认预约的条件与结果"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "leave_waitlist_vs_promoted_cancel"
+  },
+  {
+    "case_id": "ret-heldout-032",
+    "split": "heldout",
+    "family_id": "reschedule_window",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "周五的场次挪到下周，报名窗口会重开吗？已订好的人能不能过了原截止时间再退？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ],
+      [
+        "knowledge/reservation-rules.md#活动变更后的取消边界"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "activity_change_vs_cancel_deadline"
+  },
+  {
+    "case_id": "ret-heldout-033",
+    "split": "heldout",
+    "family_id": "change_delivery",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "同一活动下我排了好几场，主办方改了标题。哪些等待中的人能收到消息，我会收到几条，能单独标已读吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ],
+      [
+        "knowledge/activity-and-notifications.md#个人通知查询与已读状态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "change_notify_targets_vs_personal_notify"
+  },
+  {
+    "case_id": "ret-heldout-034",
+    "split": "heldout",
+    "family_id": "ttl_and_recovery",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "卡片一直没点，多久会作废？要是已经点了却一直等不到响应，怎么查提交结果？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ],
+      [
+        "knowledge/agent-confirmation-and-account.md#确认超时或断网后的查单恢复"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": "card_ttl_vs_confirm_timeout_recovery"
+  },
+  {
+    "case_id": "ret-heldout-035",
+    "split": "heldout",
+    "family_id": "promotion_vs_switch",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "已经排上队的人遇到有人退位会自动补上吗？没抢到座的预约卡又会自动替我排队吗？付费能插到队首吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ],
+      [
+        "knowledge/agent-confirmation-and-account.md#预约失败与候补失败互不自动切换"
+      ]
+    ],
+    "unsupported_claim": "付费获得候补队首优先权的政策",
+    "confusion_pair": "waitlist_auto_promote_vs_no_auto_switch"
+  },
+  {
+    "case_id": "ret-heldout-036",
+    "split": "heldout",
+    "family_id": "expiry_and_retention",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "开场了还没等到空位，我的排号会怎样？平台会把这条过期记录保留多少天？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补失效与过期"
+      ]
+    ],
+    "unsupported_claim": "过期候补记录的保存天数",
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-037",
+    "split": "heldout",
+    "family_id": "disabled_relogin",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "账号被禁用后，满足什么条件才能重新登录去查订单？提交解禁申请后几个工作日能批下来？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ]
+    ],
+    "unsupported_claim": "账号解禁申请的审核时限",
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-038",
+    "split": "heldout",
+    "family_id": "queue_time_and_limit",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "候补和普通预约是同一时间开放的吗？一个人最多能同时排几个不同的场次？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": "跨场次同时候补的数量上限",
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-039",
+    "split": "heldout",
+    "family_id": "sourdough",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "夏天做面包，怎么判断面团已经发好了？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-040",
+    "split": "heldout",
+    "family_id": "astronomy",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "在北半球怎么借助北斗七星找到北极星？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-041",
+    "split": "heldout",
+    "family_id": "literature",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "《桃花源记》里说的“阡陌交通”是什么意思？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-042",
+    "split": "heldout",
+    "family_id": "linux_storage",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "电脑磁盘快满了，Linux 下怎么找出占空间最大的几个目录？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-043",
+    "split": "heldout",
+    "family_id": "language",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "英语里 borrow 和 lend 分别该怎么用？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-044",
+    "split": "heldout",
+    "family_id": "pottery",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "陶土做的小碗晾干后为什么会开裂？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-045",
+    "split": "heldout",
+    "family_id": "rain_forecast",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "周日的露天活动在西湖边，下午那一带降雨概率大吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-046",
+    "split": "heldout",
+    "family_id": "metro_route",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "预约的展览在市民中心，从东站过去坐哪条地铁少换乘？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-047",
+    "split": "heldout",
+    "family_id": "outfit",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "第一次参加草坪交流活动，穿细高跟还是平底鞋合适？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-048",
+    "split": "heldout",
+    "family_id": "food_nearby",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "演出通知写着晚上八点散场，周边还有哪家面馆营业？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-049",
+    "split": "heldout",
+    "family_id": "camping",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "露营活动要自己搭帐篷，风大的时候地钉往哪个方向打？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-050",
+    "split": "heldout",
+    "family_id": "printing",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "想把预约通知印在一张 A4 纸上，打印机怎么设置双面？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-051",
+    "split": "heldout",
+    "family_id": "photo_storage",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "拍完两天活动大概有一千张 RAW 照片，得准备多大的硬盘？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-052",
+    "split": "heldout",
+    "family_id": "presentation",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "我得在活动开场前讲两分钟，有什么办法能缓解上台紧张？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-053",
+    "split": "heldout",
+    "family_id": "time_zone",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "通知上写线上活动按伦敦冬令时早上十点开始，换成北京时间是几点？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-054",
+    "split": "heldout",
+    "family_id": "confirm_compensation",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "确认卡片提交超时让我错过最后一个名额，平台按什么标准给补偿？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-055",
+    "split": "heldout",
+    "family_id": "hot_rate_limit",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "热门场次专属报名通道限制同一设备每分钟提交几次申请？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-056",
+    "split": "heldout",
+    "family_id": "queue_credit",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "候补过期的次数多了会扣账号信用分吗？扣几分会限制报名？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-057",
+    "split": "heldout",
+    "family_id": "reserve_cashback",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "已确认预约取消成功后，原路退款要几个工作日到账？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-058",
+    "split": "heldout",
+    "family_id": "event_age",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "普通场次允许未满十四岁的孩子用自己的账号独立预约吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-059",
+    "split": "heldout",
+    "family_id": "checkin_code",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "候补成功后生成的预约订单，到现场核销时用动态码还是静态码？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-060",
+    "split": "heldout",
+    "family_id": "notification_sms",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "我想把活动变更的站内通知同步发到手机短信，包月怎么收费？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-061",
+    "split": "heldout",
+    "family_id": "account_mfa",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "账号改密以后，平台支持用哪几款动态口令软件做二次验证？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-062",
+    "split": "heldout",
+    "family_id": "change_lodging",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "场次改期害我多住一晚，申请住宿补贴要交哪些凭证？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-063",
+    "split": "heldout",
+    "family_id": "card_extension",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "确认卡片的五分钟快到了，可以申请付费续时几次？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-064",
+    "split": "heldout",
+    "family_id": "membership_quota",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "热门场次会固定留出多少比例的预约名额给年卡会员？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-065",
+    "split": "heldout",
+    "family_id": "waitlist_rank_display",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "候补排队页面上显示的预计等待时长用的是什么计算公式？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-066",
+    "split": "heldout",
+    "family_id": "reservation_no_show",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "我没取消已确认的预约也没到场，累计几次会被列入黑名单？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-067",
+    "split": "heldout",
+    "family_id": "event_review",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "已发布活动改了标题之后，管理员得走几级内容复审？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-heldout-068",
+    "split": "heldout",
+    "family_id": "data_erasure",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "注销账号时，平台会在多长时间内彻底删除我的预约订单和确认卡片？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  }
+]

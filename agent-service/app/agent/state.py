@@ -92,6 +92,7 @@ class AgentState(TypedDict):
     candidate_activities: list[CandidateActivity]
     candidate_sessions: list[CandidateSession]
     tool_rounds: int
+    rule_turn_budget_remaining: float
     tool_arg_error_counts: dict[str, int]
     tool_retry_exhausted: bool
     degraded_reason: str | None

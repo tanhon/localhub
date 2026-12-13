@@ -1,9 +1,12 @@
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, get_args
 from uuid import UUID
 
 from langchain_core.messages import AIMessage
+
+from app.config import RetrievalMode
+from app.rag.retrieval import RetrievalTrace
 
 
 ErrorCategory = Literal[
@@ -65,6 +68,7 @@ class ToolTrace(TypedDict):
     errorCode: str | None
     isRetry: bool
     sanitizedArgs: dict[str, Any]
+    retrieval: NotRequired[RetrievalTrace]
 
 
 # 整轮请求最终产出的顶层快照
@@ -92,6 +96,44 @@ def _non_neg_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+_RETRIEVAL_PATHS = {
+    *get_args(RetrievalMode), "unavailable", "bm25_degraded", "bm25_rerank_degraded",
+    "dense_degraded", "dense_rerank_degraded", "dense_fallback",
+}
+_RETRIEVAL_REASONS = {
+    "EMBEDDING_NOT_CONFIGURED", "EMBEDDING_TIMEOUT", "EMBEDDING_RATE_LIMITED", "EMBEDDING_AUTH_ERROR",
+    "EMBEDDING_INVALID_RESPONSE", "EMBEDDING_UPSTREAM_ERROR", "QDRANT_TIMEOUT", "QDRANT_UPSTREAM_ERROR",
+    "QDRANT_INVALID_RESPONSE", "BM25_INDEX_UNAVAILABLE", "CORPUS_VERSION_MISMATCH",
+    "RERANK_NOT_CONFIGURED", "RERANK_TIMEOUT", "RERANK_RATE_LIMITED", "RERANK_AUTH_ERROR",
+    "RERANK_INPUT_ERROR", "RERANK_UPSTREAM_ERROR", "RERANK_INVALID_RESPONSE", "RETRIEVAL_BUDGET_EXHAUSTED",
+}
+
+
+def sanitize_retrieval(value: Any) -> RetrievalTrace | None:
+    if not isinstance(value, dict):
+        return None
+    reasons = value.get("fallbackReasons")
+    if (
+        value.get("requestedMode") not in get_args(RetrievalMode)
+        or not isinstance(value.get("actualPath"), str) or value["actualPath"] not in _RETRIEVAL_PATHS
+        or value.get("rerankStatus") not in ("ok", "failed", "skipped", "not_enabled")
+        or value.get("outcome") not in ("matched", "no_evidence", "unavailable")
+        or type(value.get("degraded")) is not bool or not isinstance(reasons, list)
+        or _non_neg_int(value.get("returnedCount")) is None
+    ):
+        return None
+    return RetrievalTrace(
+        requestedMode=value["requestedMode"], actualPath=value["actualPath"], degraded=value["degraded"],
+        fallbackReasons=[r for r in reasons if isinstance(r, str) and r in _RETRIEVAL_REASONS],
+        rerankStatus=value["rerankStatus"], outcome=value["outcome"], returnedCount=value["returnedCount"],
+        embeddingMs=_non_neg_int(value.get("embeddingMs")), qdrantMs=_non_neg_int(value.get("qdrantMs")),
+        bm25Ms=_non_neg_int(value.get("bm25Ms")), rerankMs=_non_neg_int(value.get("rerankMs")),
+        denseCount=_non_neg_int(value.get("denseCount")), bm25Count=_non_neg_int(value.get("bm25Count")),
+        unionCount=_non_neg_int(value.get("unionCount")), rerankInputCount=_non_neg_int(value.get("rerankInputCount")),
+        rerankTotalTokens=_non_neg_int(value.get("rerankTotalTokens")),
+    )
 
 
 def _is_iso_date(value: Any) -> bool:
@@ -221,6 +263,7 @@ class TraceCollector:
         status: Literal["success", "error"],
         error_code: str | None = None,
         is_retry: bool = False,
+        retrieval: RetrievalTrace | None = None,
     ) -> None:
         self.tools.append(
             ToolTrace(
@@ -232,6 +275,8 @@ class TraceCollector:
                 sanitizedArgs=sanitize_tool_args(name, args),
             )
         )
+        if name == "search_rules" and (safe := sanitize_retrieval(retrieval)) is not None:
+            self.tools[-1]["retrieval"] = safe
 
     # 按命中顺序去重保存规则引用ID
     def set_citation_ids(self, citation_ids: list[str]) -> None:

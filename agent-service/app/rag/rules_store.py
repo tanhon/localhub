@@ -1,6 +1,9 @@
+import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 from math import ceil, isfinite
-from typing import Protocol, TypedDict
+from time import perf_counter
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 from uuid import UUID
 
 import httpx
@@ -12,6 +15,10 @@ from app.config import Settings
 from .chunking import RuleChunk
 from .embeddings import EMBEDDING_DIMENSIONS, AsyncDashScopeEmbeddingClient, EmbeddingClient, EmbeddingError
 
+if TYPE_CHECKING:
+    from .retrieval import RetrievalTrace
+
+_UNSET = object()
 
 _RULES_UNAVAILABLE_MESSAGE = "公开规则知识库当前暂不可用，请稍后重试。"
 
@@ -27,7 +34,32 @@ class RuleSearchHit(TypedDict):
 
 
 class RuleSearchUnavailableError(RuntimeError):
-    pass
+    def __init__(self, message: str = _RULES_UNAVAILABLE_MESSAGE, *, telemetry: "RetrievalTrace | None" = None):
+        super().__init__(message)
+        self.telemetry = telemetry
+
+
+@dataclass(frozen=True)
+class DenseCandidate:
+    hit: RuleSearchHit
+    content_hash: str | None
+    rank: int
+
+
+@dataclass(frozen=True)
+class DenseRecallResult:
+    candidates: list[DenseCandidate]
+    embedding_ms: int
+    qdrant_ms: int
+
+
+class StageError(RuntimeError):
+    def __init__(self, stage: Literal["embedding", "qdrant"], reason: str):
+        super().__init__(reason)
+        self.stage = stage
+        self.reason = reason
+        self.embedding_ms: int | None = None
+        self.qdrant_ms: int | None = None
 
 
 class RuleSearcher(Protocol):
@@ -195,6 +227,10 @@ class RulesVectorStore:
 
 
 def _format_hits(points: Sequence[models.ScoredPoint]) -> list[RuleSearchHit]:
+    return [candidate.hit for candidate in _format_candidates(points)]
+
+
+def _format_candidates(points: Sequence[models.ScoredPoint]) -> list[DenseCandidate]:
     hits = []
     for point in sorted(points, key=lambda point: point.score, reverse=True): # 按余弦分降序保底排序
         payload = point.payload
@@ -216,14 +252,16 @@ def _format_hits(points: Sequence[models.ScoredPoint]) -> list[RuleSearchHit]:
         if type(score) not in (int, float) or not isfinite(score):
             raise ValueError("规则切片分数无效")
         body = text.partition("\n")[2] # 去除标题头，只取正文
-        hits.append(RuleSearchHit(
+        hit = RuleSearchHit(
             citationId=str(point_id),
             title=title,
             source=source,
             excerpt=" ".join(body.split())[:220],
             text=text,
             score=float(score),
-        ))
+        )
+        digest = payload.get("content_hash")
+        hits.append(DenseCandidate(hit, digest if isinstance(digest, str) else None, len(hits) + 1))
     return hits
 
 
@@ -243,7 +281,7 @@ class AsyncRulesRetriever:
         self._client = qdrant_client if qdrant_client is not None else AsyncQdrantClient(
             url=str(settings.qdrant_url),
             trust_env=False,
-            timeout=ceil(settings.request_timeout_seconds),
+            timeout=ceil(settings.rule_qdrant_timeout_seconds),
             check_compatibility=False,
         )
         self._owns_embedder = embedder is None
@@ -270,28 +308,68 @@ class AsyncRulesRetriever:
         if not 1 <= top_k <= 20:
             raise ValueError("top_k 必须在 1 到 20 之间")
 
-        effective_min_score = self._default_min_score if min_score is None else min_score
+        try:
+            result = await self.recall_dense(
+                query, limit=top_k, min_score=self._default_min_score if min_score is None else min_score,
+                embedding_timeout=self._settings.rule_embedding_timeout_seconds,
+                qdrant_timeout=self._settings.rule_qdrant_timeout_seconds,
+                deadline=perf_counter() + self._settings.rule_retrieval_timeout_seconds,
+            )
+        except StageError:
+            raise RuleSearchUnavailableError() from None
+        return [candidate.hit for candidate in result.candidates]
+
+    async def recall_dense(
+        self, query: str, *, limit: int, min_score: float | None | object = _UNSET,
+        embedding_timeout: float | None = None, qdrant_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> DenseRecallResult:
+        threshold = self._default_min_score if min_score is _UNSET else min_score
+        start = perf_counter()
         try:
             if self._embedder is None:
                 key = self._settings.dashscope_api_key
                 if key is None or not key.get_secret_value().strip():
-                    raise RuleSearchUnavailableError(_RULES_UNAVAILABLE_MESSAGE)
+                    raise EmbeddingError("未配置向量服务", "EMBEDDING_NOT_CONFIGURED")
                 self._embedder = AsyncDashScopeEmbeddingClient(self._settings)
-            vector = await self._embedder.embed_query(query)
-        except (EmbeddingError, httpx.HTTPError, TimeoutError):
-            raise RuleSearchUnavailableError(_RULES_UNAVAILABLE_MESSAGE) from None
+            timeout = _stage_timeout(embedding_timeout, deadline)
+            async with asyncio.timeout(timeout):
+                if isinstance(self._embedder, AsyncDashScopeEmbeddingClient):
+                    vector = await self._embedder.embed_query(query, timeout_seconds=timeout)
+                else:
+                    vector = await self._embedder.embed_query(query)
+            if not isinstance(vector, list) or not vector or not all(
+                type(x) in (float, int) and isfinite(x) for x in vector
+            ):
+                raise EmbeddingError("向量无效", "EMBEDDING_INVALID_RESPONSE")
+        except (EmbeddingError, httpx.HTTPError, TimeoutError) as exc:
+            if isinstance(exc, EmbeddingError):
+                reason = exc.reason
+            elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                reason = "EMBEDDING_TIMEOUT"
+            else:
+                reason = "EMBEDDING_UPSTREAM_ERROR"
+            error = StageError("embedding", reason)
+            error.embedding_ms = int((perf_counter() - start) * 1000)
+            raise error from None
 
+        qdrant_start = perf_counter()
+        embedding_ms = int((qdrant_start - start) * 1000)
         try:
-            response = await self._client.query_points(
-                self._collection_name,
-                query=vector,
-                limit=top_k,
-                score_threshold=effective_min_score,
-                with_payload=True,
-            )
+            async with asyncio.timeout(_stage_timeout(qdrant_timeout, deadline)):
+                response = await self._client.query_points(
+                    self._collection_name,
+                    query=vector,
+                    limit=limit,
+                    score_threshold=threshold,
+                    with_payload=True,
+                )
             if not isinstance(response.points, list):
                 raise ValueError("规则检索结果无效")
-            return _format_hits(response.points)
+            candidates = _format_candidates(response.points)
+            if threshold is not None:
+                candidates = [c for c in candidates if c.hit["score"] > threshold]
+            return DenseRecallResult(candidates, embedding_ms, int((perf_counter() - qdrant_start) * 1000))
         except (
             UnexpectedResponse,
             ResponseHandlingException,
@@ -303,5 +381,24 @@ class AsyncRulesRetriever:
             OverflowError,
             TypeError,
             ValueError,
-        ):
-            raise RuleSearchUnavailableError(_RULES_UNAVAILABLE_MESSAGE) from None
+        ) as exc:
+            cause = exc.source if isinstance(exc, ResponseHandlingException) else exc
+            if isinstance(cause, (httpx.TimeoutException, TimeoutError)):
+                reason = "QDRANT_TIMEOUT"
+            elif isinstance(cause, (UnexpectedResponse, httpx.HTTPError)):
+                reason = "QDRANT_UPSTREAM_ERROR"
+            else:
+                reason = "QDRANT_INVALID_RESPONSE"
+            error = StageError("qdrant", reason)
+            error.embedding_ms = embedding_ms
+            error.qdrant_ms = int((perf_counter() - qdrant_start) * 1000)
+            raise error from None
+
+
+def _stage_timeout(limit: float | None, deadline: float | None) -> float | None:
+    if deadline is None:
+        return limit
+    remaining = deadline - perf_counter()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining if limit is None else min(limit, remaining)

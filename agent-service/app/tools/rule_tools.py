@@ -1,8 +1,9 @@
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, ValidationError, field_validator
 
-from app.rag import RuleSearchUnavailableError
+from app.rag import RetrievalTrace, RuleSearchUnavailableError, TraceableRuleSearcher
 from app.tools.read_tools import ToolArguments, _argument_error, _tool_error
 
 if TYPE_CHECKING:
@@ -41,25 +42,44 @@ RULES_UNAVAILABLE_MESSAGE = "公开规则知识库当前暂不可用，请稍后
 
 
 async def execute_rule_tool(name: str, args: dict[str, Any], runtime: "AgentRuntimeContext") -> dict[str, Any]:
+    payload, _ = await execute_rule_tool_with_trace(name, args, runtime)
+    return payload
+
+
+async def execute_rule_tool_with_trace(
+    name: str, args: dict[str, Any], runtime: "AgentRuntimeContext", *, remaining_turn_budget: float | None = None,
+) -> tuple[dict[str, Any], RetrievalTrace | None]:
     model, _ = RULE_TOOLS[name]
     try:
         params = model.model_validate(args)
     except ValidationError as error:
-        return _argument_error(model, error)
+        return _argument_error(model, error), None
 
     if runtime.rule_searcher is None:
-        return _tool_error("RULES_UNAVAILABLE", RULES_UNAVAILABLE_MESSAGE)
+        return _tool_error("RULES_UNAVAILABLE", RULES_UNAVAILABLE_MESSAGE), None
 
     top_k = params.top_k if "top_k" in params.model_fields_set else runtime.rule_top_k
+    trace = None
     try:
-        hits = await runtime.rule_searcher.search(params.query, top_k=top_k, min_score=runtime.rule_min_score)
-    except RuleSearchUnavailableError:
-        return _tool_error("RULES_UNAVAILABLE", RULES_UNAVAILABLE_MESSAGE)
+        if isinstance(runtime.rule_searcher, TraceableRuleSearcher):
+            outcome = await runtime.rule_searcher.search_with_trace(
+                params.query, top_k=top_k, min_score=runtime.rule_min_score, budget_seconds=remaining_turn_budget,
+            )
+            hits, trace = outcome.hits, outcome.telemetry
+        else:
+            if remaining_turn_budget is not None and remaining_turn_budget <= 0:
+                raise RuleSearchUnavailableError()
+            async with asyncio.timeout(remaining_turn_budget):
+                hits = await runtime.rule_searcher.search(params.query, top_k=top_k, min_score=runtime.rule_min_score)
+    except RuleSearchUnavailableError as exc:
+        return _tool_error("RULES_UNAVAILABLE", RULES_UNAVAILABLE_MESSAGE), exc.telemetry
+    except TimeoutError:
+        return _tool_error("RULES_UNAVAILABLE", RULES_UNAVAILABLE_MESSAGE), None
 
     if not hits:
         return {"data": {
             "matched": False,
             "hits": [],
             "message": "公开规则库中未检索到足够相关的规则条款。请勿编造规则，直接告知用户当前公开规则资料未涵盖该问题。",
-        }}
-    return {"data": {"matched": True, "hits": hits}}
+        }}, trace
+    return {"data": {"matched": True, "hits": hits}}, trace

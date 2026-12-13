@@ -1,10 +1,12 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, HttpUrl, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
+RetrievalMode = Literal["dense", "bm25", "hybrid", "hybrid_rerank"]
 
 
 class Settings(BaseSettings):
@@ -24,8 +26,22 @@ class Settings(BaseSettings):
     dashscope_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     llm_model: str = "qwen-plus"
     embedding_model: str = "text-embedding-v4"
+    dashscope_rerank_url: HttpUrl = HttpUrl("https://dashscope.aliyuncs.com/compatible-api/v1/reranks")
+    rerank_model: str = "qwen3-rerank"
+    rule_retrieval_mode: RetrievalMode = "hybrid_rerank"
     rule_min_score: float = Field(default=0.45, ge=0.0, le=1.0, allow_inf_nan=False)
     rule_top_k: int = Field(default=4, ge=1, le=6)
+    rule_recall_limit: int = Field(default=8, ge=1, le=20)
+    rule_rerank_candidate_limit: int = Field(default=8, ge=1, le=20)
+    rule_rrf_k: int = Field(default=10, ge=1, le=200)
+    rule_bm25_min_score: float = Field(default=1.5, ge=0.0, allow_inf_nan=False)
+    rule_bm25_min_coverage: float = Field(default=0.20, ge=0.0, le=1.0, allow_inf_nan=False)
+    rule_rerank_min_score: float | None = Field(default=0.40, ge=0.0, le=1.0, allow_inf_nan=False)
+    rule_retrieval_timeout_seconds: float = Field(default=6.0, gt=0, allow_inf_nan=False)
+    rule_embedding_timeout_seconds: float = Field(default=2.5, gt=0, allow_inf_nan=False)
+    rule_qdrant_timeout_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    rule_rerank_timeout_seconds: float = Field(default=2.5, gt=0, allow_inf_nan=False)
+    rule_turn_budget_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     allowed_origins: list[str] = Field(
         default_factory=lambda: [
             "http://127.0.0.1:8000",
@@ -39,7 +55,7 @@ class Settings(BaseSettings):
     llm_retry_base_delay_seconds: float = Field(default=0.5, ge=0.0, le=10.0, allow_inf_nan=False) # 退避基础等待时间
     llm_retry_total_budget_seconds: float = Field(default=45.0, gt=0, allow_inf_nan=False) # 重试总耗时上限
 
-    @field_validator("localhub_base_url", "qdrant_url", "dashscope_base_url")
+    @field_validator("localhub_base_url", "qdrant_url", "dashscope_base_url", "dashscope_rerank_url")
     @classmethod
     def validate_base_url(cls, url: HttpUrl | None) -> HttpUrl | None:
         if url is not None and (

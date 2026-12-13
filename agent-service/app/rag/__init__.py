@@ -24,6 +24,9 @@ from .rules_store import (
     RulesVectorStore,
     create_qdrant_client,
 )
+from .bm25 import LocalBM25Index
+from .reranker import AsyncDashScopeReranker, RerankError
+from .retrieval import HybridRulesRetriever, RetrievalTrace, RuleSearchOutcome, TraceableRuleSearcher
 
 
 __all__ = [
@@ -40,6 +43,13 @@ __all__ = [
     "EmbeddingClient",
     "EmbeddingError",
     "AsyncRulesRetriever",
+    "LocalBM25Index",
+    "AsyncDashScopeReranker",
+    "RerankError",
+    "HybridRulesRetriever",
+    "RetrievalTrace",
+    "RuleSearchOutcome",
+    "TraceableRuleSearcher",
     "CollectionConfigError",
     "IngestSummary",
     "RuleSearchHit",

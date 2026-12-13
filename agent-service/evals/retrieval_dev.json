@@ -1,0 +1,616 @@
+[
+  {
+    "case_id": "ret-dev-001",
+    "split": "dev",
+    "family_id": "reserve_duplicate",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "同一账号已有该场次的有效预约，还有余量时能再预约一份吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-002",
+    "split": "dev",
+    "family_id": "queue_duplicate",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "候补记录还在等待中，同一账号能对该场次重复申请候补吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-003",
+    "split": "dev",
+    "family_id": "published_filter",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "公开活动列表里，已发布活动至少要有几个符合筛选条件的可见场次？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#公开活动与可见场次范围"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-004",
+    "split": "dev",
+    "family_id": "notice_unread_filter",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "站内通知支持按已读状态筛选吗？哪里能查到未读通知总数？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#个人通知查询与已读状态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-005",
+    "split": "dev",
+    "family_id": "session_logout",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "我主动退出登录的那一刻，当前登录令牌还有效吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-006",
+    "split": "dev",
+    "family_id": "card_final_states",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "确认卡片有哪些终态？执行失败以后状态还能变成已完成吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-007",
+    "split": "dev",
+    "family_id": "waitlist_cancelled_event",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "活动被取消和单个场次被取消，等待中的候补分别会被标记成什么状态？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补失效与过期"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-008",
+    "split": "dev",
+    "family_id": "promotion_ineligible",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "轮到队首自动转正时，如果用户已经持有同一场次的有效预约，候补算成功还是失败？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-009",
+    "split": "dev",
+    "family_id": "changed_membership",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "已发布活动更换场馆后，原有预约资格和候补排队顺序会重置吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-010",
+    "split": "dev",
+    "family_id": "card_snapshot",
+    "category": "exact_term",
+    "answerability": "full",
+    "query": "准备待确认卡片时会做资格预检吗？卡片展示快照是什么时候保存的？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片的作用与名额规则"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-011",
+    "split": "dev",
+    "family_id": "reserve_duplicate",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我给自己订过这一场了，想用同一个号再给室友占个座，行得通吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-012",
+    "split": "dev",
+    "family_id": "queue_duplicate",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我已经排上了，还能再多排一次提高被选上的机会吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-013",
+    "split": "dev",
+    "family_id": "published_filter",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "按周末来搜，某个展览只有周三能去，结果里还会列它吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#公开活动与可见场次范围"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-014",
+    "split": "dev",
+    "family_id": "session_logout",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "在公用电脑上登出以后，拿刚才那张通行凭证还能翻我的订单吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-015",
+    "split": "dev",
+    "family_id": "card_consent",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "小助手把报名单发来了，我回一句“就这么定了”就算报上了么？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片的作用与名额规则"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-016",
+    "split": "dev",
+    "family_id": "promotion_ineligible",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "好不容易排到最前面，偏偏这时我的号被封了，这次还能补进去吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-017",
+    "split": "dev",
+    "family_id": "changed_membership",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "主办方把课搬去另一个馆，我好不容易排到的第二名还算数吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-018",
+    "split": "dev",
+    "family_id": "waitlist_cancelled_event",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "我还在等人退位，主办方却把这场撤了，我的排号会怎么显示？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补失效与过期"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-019",
+    "split": "dev",
+    "family_id": "vacancy_no_queue",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "明明有空座也没人排着，我偏想先排个号，系统会让我怎么做？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-020",
+    "split": "dev",
+    "family_id": "card_final_states",
+    "category": "paraphrase",
+    "answerability": "full",
+    "query": "刚才那张单子已经显示办完了，过一会儿还可能跳回让我点头的那一步吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-021",
+    "split": "dev",
+    "family_id": "reserve_and_queue_duplicate",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "我已经订到周六那一场了，既想再订一份又想多挂个候补，这两种申请分别允许吗？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ],
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-022",
+    "split": "dev",
+    "family_id": "promotion_and_read",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "排队补上之后平台会给我发什么消息？我能只把这条消息设成已读吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ],
+      [
+        "knowledge/activity-and-notifications.md#个人通知查询与已读状态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-023",
+    "split": "dev",
+    "family_id": "logout_and_consent",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "刚拿到报名卡就退出了账号，还能直接点它吗？重新登录后在聊天里说同意能代替点按钮吗？",
+    "required_source_groups": [
+      [
+        "knowledge/agent-confirmation-and-account.md#账号登录改密与数据隔离"
+      ],
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片的作用与名额规则"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-024",
+    "split": "dev",
+    "family_id": "change_and_visibility",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "换场馆后原来订的位置还算数吗？这场已经开始了，还会出现在公开场次列表里吗？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#活动重要变更与通知对象"
+      ],
+      [
+        "knowledge/activity-and-notifications.md#公开活动与可见场次范围"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-025",
+    "split": "dev",
+    "family_id": "queue_and_card_failure",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "有空位也没人候补时，申请排队会收到什么提示？如果候补确认失败，原来那张卡还能改成成功吗？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#申请候补的条件"
+      ],
+      [
+        "knowledge/agent-confirmation-and-account.md#确认卡片有效期与终态"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-026",
+    "split": "dev",
+    "family_id": "promotion_and_end",
+    "category": "multi_clause",
+    "answerability": "full",
+    "query": "我排第一但账号已禁用，轮到我补位时算什么结果？如果还没轮到我整场就撤销了，又算什么结果？",
+    "required_source_groups": [
+      [
+        "knowledge/waitlist-rules.md#候补排队与自动转正"
+      ],
+      [
+        "knowledge/waitlist-rules.md#候补失效与过期"
+      ]
+    ],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-027",
+    "split": "dev",
+    "family_id": "notice_archive",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "我可以只看未读的站内消息吗？读过的消息过几天会被系统清空？",
+    "required_source_groups": [
+      [
+        "knowledge/activity-and-notifications.md#个人通知查询与已读状态"
+      ]
+    ],
+    "unsupported_claim": "已读站内消息的自动清理期限",
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-028",
+    "split": "dev",
+    "family_id": "reserve_identity",
+    "category": "multi_clause",
+    "answerability": "partial",
+    "query": "同一个号能给同一场下两笔有效预约吗？下单前是不是还得上传身份证照片？",
+    "required_source_groups": [
+      [
+        "knowledge/reservation-rules.md#普通预约资格条件"
+      ]
+    ],
+    "unsupported_claim": "预约前上传身份证照片的要求",
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-029",
+    "split": "dev",
+    "family_id": "houseplants",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "薄荷叶子边缘发黄，浇水应该勤一点还是少一点？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-030",
+    "split": "dev",
+    "family_id": "spreadsheets",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "表格里的日期全变成了五位数，怎么改回年月日？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-031",
+    "split": "dev",
+    "family_id": "stain_removal",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "白衬衣沾了咖啡，怎么洗才不留印子？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-032",
+    "split": "dev",
+    "family_id": "music_theory",
+    "category": "easy_oos",
+    "answerability": "none",
+    "query": "吉他谱上的空心圆和叉号各代表什么？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-033",
+    "split": "dev",
+    "family_id": "event_parking",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "我预约了周末的讲座，附近哪个停车场一小时最便宜？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-034",
+    "split": "dev",
+    "family_id": "photo_exposure",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "晚上拍活动现场，快门调到多少才不容易糊？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-035",
+    "split": "dev",
+    "family_id": "device_audio",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "手机老是响个不停，怎么单独把活动通知的铃声换掉？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-036",
+    "split": "dev",
+    "family_id": "event_slogan",
+    "category": "weak_bait_oos",
+    "answerability": "none",
+    "query": "社团要办旧书交换活动，能帮我想句押韵的口号吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-037",
+    "split": "dev",
+    "family_id": "hot_invoice",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "走热门场次专属通道订到的票，可以给公司开增值税专用发票吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-038",
+    "split": "dev",
+    "family_id": "queue_penalty",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "主动退出还在等待中的候补，违约金是按次收还是按票价比例收？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-039",
+    "split": "dev",
+    "family_id": "account_appeal_phone",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "修改密码后账号被禁用了，能给我人工申诉的电话号码吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-040",
+    "split": "dev",
+    "family_id": "reserve_gifting",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "本人有一笔已确认预约，平台允许把订单过户给弟弟吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-041",
+    "split": "dev",
+    "family_id": "card_translation",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "待确认卡片能切换成英文版给外国朋友看吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-042",
+    "split": "dev",
+    "family_id": "promotion_fee",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "候补自动转正时要额外交多少服务费，会员能免吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-043",
+    "split": "dev",
+    "family_id": "change_transport",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "活动临时换到另一个场馆，主办方按规定得派接驳车吗？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  },
+  {
+    "case_id": "ret-dev-044",
+    "split": "dev",
+    "family_id": "notification_export",
+    "category": "hard_oos",
+    "answerability": "none",
+    "query": "我想把站内通知列表导出成电子表格，平台限制一次最多导出多少条？",
+    "required_source_groups": [],
+    "unsupported_claim": null,
+    "confusion_pair": null
+  }
+]

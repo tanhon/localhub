@@ -23,7 +23,7 @@ from app.api import actions, auth, conversations
 from app.auth.session_store import SessionStore
 from app.clients.localhub import LocalHubClient
 from app.config import Settings
-from app.rag import AsyncRulesRetriever, RuleSearcher
+from app.rag import HybridRulesRetriever, RuleSearcher
 from app.storage.conversations import ConversationStore
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
@@ -142,7 +142,7 @@ def create_app(
                 else (build_default_title_model(config) if chat_model is None else None)
             )
             app.state.active_conversations = set()
-            default_retriever = AsyncRulesRetriever(config) if rule_searcher is None else None
+            default_retriever = HybridRulesRetriever(config) if rule_searcher is None else None
             app.state.rule_searcher = default_retriever if rule_searcher is None else rule_searcher
             try:
                 yield

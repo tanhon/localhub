@@ -1,17 +1,21 @@
 import re
 import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from app.config import SERVICE_DIR
+from .embeddings import EMBEDDING_DIMENSIONS
 
 
 RULE_POINT_NAMESPACE = NAMESPACE_URL
 DEFAULT_KNOWLEDGE_DIR = SERVICE_DIR / "knowledge"
 DEFAULT_MAX_CHUNK_CHARS = 500
 INTRO_SECTION_ANCHOR = "_intro"
+MAX_DOCUMENT_BYTES = 65536
+MAX_DOCUMENT_CHUNKS = 128
 
 _DOC_ID = re.compile(r"[a-z0-9][a-z0-9_-]*") # 文档文件名
 _HEADING = re.compile(r"^ {0,3}(#{1,3})(?:[ \t]+([^\n]*)|$)", re.MULTILINE) # 大小标题
@@ -105,20 +109,61 @@ def _build_chunks(
     return chunks
 
 
+class RuleSizeError(ValueError):
+    pass
+
+
+def normalize_markdown(markdown: str) -> str:
+    return markdown.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def content_sha256(markdown: str) -> str:
+    return sha256(normalize_markdown(markdown).encode("utf-8")).hexdigest()
+
+
+def current_index_profile(embedding_model: str) -> str:
+    return f"{embedding_model}:{EMBEDDING_DIMENSIONS}:chunk-v1"
+
+
+def compute_snapshot_sha256(index_profile: str, entries: Iterable[Mapping]) -> str:
+    lines = [f"profile:{index_profile}"]
+    for entry in sorted(entries, key=lambda e: e["docId"]):
+        lines.append(f"{entry['docId']}|{entry['versionNo']}|{entry['contentSha256']}")
+    return sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 # 文档切分
 def _document_chunks(path: Path, limit: int) -> list[RuleChunk]:
     doc_id = path.stem # 取路径最后的文件名，去掉文件后缀，也就是.md
-    if _DOC_ID.fullmatch(doc_id) is None:
-        raise ValueError(f"规则文档文件名必须为小写 ASCII slug：{path.name}")
+    return chunk_markdown(doc_id, path.read_bytes().decode("utf-8"), max_chunk_chars=limit)
 
-    markdown = path.read_text(encoding="utf-8")
+
+def chunk_markdown(
+    doc_id: str, markdown: str, *, max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+) -> list[RuleChunk]:
+    return parse_markdown(doc_id, markdown, max_chunk_chars)[1]
+
+
+def parse_markdown(
+    doc_id: str, markdown: str, limit: int = DEFAULT_MAX_CHUNK_CHARS,
+) -> tuple[str, list[RuleChunk]]:
+    if limit < 1:
+        raise ValueError("规则切片正文的最大字符数必须为正数")
+    if len(doc_id) > 64 or _DOC_ID.fullmatch(doc_id) is None:
+        raise ValueError("规则文档文件名必须为小写 ASCII slug，最长 64 字符")
+    if len(markdown.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+        raise RuleSizeError("单篇规则文档不能超过 64 KiB")
+    filename = f"{doc_id}.md"
+    markdown = normalize_markdown(markdown)
     headings = list(_HEADING.finditer(markdown)) # 取出所有标题
     if not headings or headings[0][1] != "#" or not _heading_text(headings[0]):
-        raise ValueError(f"规则文档缺少一级标题：{path.name}")
+        raise ValueError(f"规则文档缺少一级标题：{filename}")
     if len(headings) == 1:
-        raise ValueError(f"规则文档缺少二级或三级小节：{path.name}")
+        raise ValueError(f"规则文档缺少二级或三级小节：{filename}")
 
     doc_title = _heading_text(headings[0])
+    if len(doc_title) > 160:
+        raise ValueError("一级标题不能超过 160 字")
     anchors: set[str] = set()
     chunks: list[RuleChunk] = []
 
@@ -131,34 +176,38 @@ def _document_chunks(path: Path, limit: int) -> list[RuleChunk]:
             doc_id=doc_id,
             anchor=INTRO_SECTION_ANCHOR,
             title=f"{doc_title} / 导言",
-            source=f"knowledge/{path.name}#{doc_anchor}",
+            source=f"knowledge/{filename}#{doc_anchor}",
             body=intro,
             limit=limit,
         ))
 
     for index, heading in enumerate(headings[1:], start=1):
         if heading[1] == "#":
-            raise ValueError(f"规则文档只能有一个一级标题：{path.name}")
+            raise ValueError(f"规则文档只能有一个一级标题：{filename}")
         section_title = _heading_text(heading)
+        if len(section_title) > 120:
+            raise ValueError("小节标题不能超过 120 字")
         anchor = _section_anchor(section_title)
         if not anchor or anchor in anchors:
-            raise ValueError(f"规则文档的小节锚点为空或重复：{path.name} / {section_title}")
+            raise ValueError(f"规则文档的小节锚点为空或重复：{filename} / {section_title}")
         anchors.add(anchor)
 
         next_heading = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
         body = markdown[heading.end():next_heading].strip() # 当前标题的末尾到下个标题的开头，取出本标题下的正文
         if not body:
-            raise ValueError(f"规则小节正文不能为空：{path.name} / {section_title}")
+            raise ValueError(f"规则小节正文不能为空：{filename} / {section_title}")
 
         chunks.extend(_build_chunks(
             doc_id=doc_id,
             anchor=anchor,
             title=f"{doc_title} / {section_title}",
-            source=f"knowledge/{path.name}#{anchor}",
+            source=f"knowledge/{filename}#{anchor}",
             body=body,
             limit=limit,
         ))
-    return chunks
+        if len(chunks) > MAX_DOCUMENT_CHUNKS:
+            raise ValueError("单篇规则文档不能超过 128 块")
+    return doc_title, chunks
 
 # 加载规则块
 def load_rule_chunks(

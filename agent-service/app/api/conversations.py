@@ -405,6 +405,7 @@ async def _stream_message(
                         request.app.state.session_store.delete(user.session_id)
                     raise
             finally:
+                runtime.rule_snapshot_pin.release()
                 # None 通知 SSE 消费端，图已结束，可以取结果或异常
                 events.put_nowait(None)
 

@@ -103,6 +103,7 @@ _RETRIEVAL_PATHS = {
     "dense_degraded", "dense_rerank_degraded", "dense_fallback",
 }
 _RETRIEVAL_REASONS = {
+    "RULE_SNAPSHOT_UNAVAILABLE",
     "EMBEDDING_NOT_CONFIGURED", "EMBEDDING_TIMEOUT", "EMBEDDING_RATE_LIMITED", "EMBEDDING_AUTH_ERROR",
     "EMBEDDING_INVALID_RESPONSE", "EMBEDDING_UPSTREAM_ERROR", "QDRANT_TIMEOUT", "QDRANT_UPSTREAM_ERROR",
     "QDRANT_INVALID_RESPONSE", "BM25_INDEX_UNAVAILABLE", "CORPUS_VERSION_MISMATCH",
@@ -125,6 +126,7 @@ def sanitize_retrieval(value: Any) -> RetrievalTrace | None:
     ):
         return None
     return RetrievalTrace(
+        snapshotRevision=_non_neg_int(value.get("snapshotRevision")),
         requestedMode=value["requestedMode"], actualPath=value["actualPath"], degraded=value["degraded"],
         fallbackReasons=[r for r in reasons if isinstance(r, str) and r in _RETRIEVAL_REASONS],
         rerankStatus=value["rerankStatus"], outcome=value["outcome"], returnedCount=value["returnedCount"],

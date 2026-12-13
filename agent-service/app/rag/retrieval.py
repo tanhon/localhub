@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Literal, Protocol, TypedDict, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, get_args, runtime_checkable
 
 import httpx
 
@@ -12,12 +12,18 @@ from app.config import RetrievalMode, Settings
 from .bm25 import BM25Candidate, LocalBM25Index, chunk_hit
 from .chunking import DEFAULT_KNOWLEDGE_DIR
 from .reranker import AsyncDashScopeReranker, RerankError
+from .snapshot import RuleSnapshot, RuleSnapshotPin
 from .rules_store import (
     AsyncRulesRetriever, DenseCandidate, RuleSearcher, RuleSearchHit, RuleSearchUnavailableError, StageError,
 )
 
 
+if TYPE_CHECKING:
+    from app.clients.rule_snapshot import RuleSnapshotClient
+
+
 class RetrievalTrace(TypedDict):
+    snapshotRevision: int | None
     requestedMode: RetrievalMode
     actualPath: str
     degraded: bool
@@ -76,7 +82,7 @@ def _rrf(dense: list[DenseCandidate], lexical: list[BM25Candidate], k: int) -> l
 
 def _initial_trace(mode: RetrievalMode) -> RetrievalTrace:
     return RetrievalTrace(
-        requestedMode=mode, actualPath=mode, degraded=False, fallbackReasons=[],
+        requestedMode=mode, actualPath=mode, degraded=False, fallbackReasons=[], snapshotRevision=None,
         rerankStatus="skipped" if mode == "hybrid_rerank" else "not_enabled",
         embeddingMs=None, qdrantMs=None, bm25Ms=None, rerankMs=None,
         denseCount=None, bm25Count=None, unionCount=None, rerankInputCount=None,
@@ -95,6 +101,7 @@ class HybridRulesRetriever:
         self, settings: Settings, *, dense: AsyncRulesRetriever | None = None,
         bm25_index: LocalBM25Index | None = None, knowledge_dir: Path = DEFAULT_KNOWLEDGE_DIR,
         reranker: AsyncDashScopeReranker | None = None,
+        snapshot_client: "RuleSnapshotClient | None" = None,
     ) -> None:
         self._settings = settings
         self._owns_dense = dense is None
@@ -102,6 +109,10 @@ class HybridRulesRetriever:
         self._owns_reranker = reranker is None
         self._reranker = reranker
         self.bm25_unavailable_reason = None
+        self._snapshot_client = snapshot_client
+        if settings.rule_source_mode == "managed":
+            self._index = None
+            return
         try:
             self._index = bm25_index or LocalBM25Index.from_knowledge_dir(knowledge_dir)
         except (ValueError, OSError):
@@ -126,6 +137,7 @@ class HybridRulesRetriever:
         mode: RetrievalMode | None = None, budget_seconds: float | None = None,
         dense_unthresholded: bool = False, dense_rerank_only: bool = False, rerank_all: bool = False,
         recall_limit: int | None = None,
+        snapshot_pin: RuleSnapshotPin | None = None,
     ) -> RuleSearchOutcome:
         cfg = self._settings
         mode = cfg.rule_retrieval_mode if mode is None else mode
@@ -136,6 +148,35 @@ class HybridRulesRetriever:
             budget = min(budget, budget_seconds)
         deadline = perf_counter() + budget
         trace = _initial_trace(mode)
+        pin = snapshot_pin if snapshot_pin is not None else RuleSnapshotPin()
+        snapshot = None
+        try:
+            if cfg.rule_source_mode == "managed" and query.strip() and budget > 0:
+                try:
+                    if self._snapshot_client is None:
+                        raise RuleSearchUnavailableError()
+                    async with asyncio.timeout(budget):
+                        snapshot = await self._snapshot_client.pin_snapshot(pin)
+                    trace["snapshotRevision"] = snapshot.revision
+                except (RuleSearchUnavailableError, TimeoutError):
+                    trace.update(actualPath="unavailable", outcome="unavailable")
+                    _degrade(trace, "RULE_SNAPSHOT_UNAVAILABLE")
+                    raise RuleSearchUnavailableError(telemetry=trace) from None
+            return await self._retrieve(
+                query, top_k, min_score, trace, deadline, snapshot, dense_unthresholded,
+                dense_rerank_only, rerank_all, recall_limit,
+            )
+        finally:
+            if snapshot_pin is None:
+                pin.release()
+
+    async def _retrieve(
+        self, query: str, top_k: int, min_score: float | None, trace: RetrievalTrace,
+        deadline: float, snapshot: RuleSnapshot | None, dense_unthresholded: bool,
+        dense_rerank_only: bool, rerank_all: bool, recall_limit: int | None,
+    ) -> RuleSearchOutcome:
+        cfg = self._settings
+        mode = trace["requestedMode"]
         dense_sources = bm25_sources = rrf_sources = None
 
         def finish(hits: list[RuleSearchHit], path: str) -> RuleSearchOutcome:
@@ -152,11 +193,11 @@ class HybridRulesRetriever:
             return finish([], mode)
         if not 1 <= top_k <= 20:
             raise ValueError("top_k 必须在 1 到 20 之间")
-        if budget <= 0:
+        if perf_counter() >= deadline:
             _degrade(trace, "RETRIEVAL_BUDGET_EXHAUSTED")
             raise unavailable()
 
-        index = self._index
+        index = snapshot.bm25 if snapshot else self._index
         limit = recall_limit or (top_k if mode == "dense" else cfg.rule_recall_limit)
         threshold = cfg.rule_min_score if min_score is None else min_score
         dense: list[DenseCandidate] = []
@@ -167,6 +208,7 @@ class HybridRulesRetriever:
                     query, limit=limit, min_score=None if dense_unthresholded else threshold,
                     embedding_timeout=cfg.rule_embedding_timeout_seconds,
                     qdrant_timeout=cfg.rule_qdrant_timeout_seconds, deadline=deadline,
+                    **({"allowed_point_ids": snapshot.physical_point_ids} if snapshot else {}),
                 )
             except StageError as error:
                 trace.update(embeddingMs=error.embedding_ms, qdrantMs=error.qdrant_ms)
@@ -178,6 +220,18 @@ class HybridRulesRetriever:
                 failed_stage = error.stage
             else:
                 dense = result.candidates
+                if snapshot:
+                    # 只允许快照中的逻辑引用，正文取自本轮已核验的 Java 文档。
+                    checked = []
+                    for candidate in dense:
+                        chunk = snapshot.chunks_by_logical.get(candidate.hit["citationId"])
+                        if chunk is None or chunk.content_hash != candidate.content_hash:
+                            _degrade(trace, "CORPUS_VERSION_MISMATCH")
+                            raise unavailable()
+                        checked.append(DenseCandidate(
+                            chunk_hit(chunk, candidate.hit["score"]), chunk.content_hash, candidate.rank,
+                        ))
+                    dense = checked
                 trace.update(embeddingMs=result.embedding_ms, qdrantMs=result.qdrant_ms, denseCount=len(dense))
                 dense_sources = [c.hit["source"] for c in dense]
                 if mode == "dense":

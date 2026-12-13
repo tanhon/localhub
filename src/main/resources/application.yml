@@ -42,6 +42,15 @@ management:
 
 
 localhub:
+  rule-sync:
+    python-base-url: ${LOCALHUB_RULE_PYTHON_BASE_URL:http://127.0.0.1:8000}
+    internal-token: ${LOCALHUB_INTERNAL_TOKEN:}
+    index-profile: ${LOCALHUB_RULE_INDEX_PROFILE:text-embedding-v4:1024:chunk-v1}
+    http-timeout-ms: 100000
+    scheduling:
+      enabled: false
+      interval-ms: 3000
+
   auth:
     refresh:
       ttl: 14d

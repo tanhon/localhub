@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, TypedDict
@@ -19,11 +19,14 @@ from starlette.types import Scope
 
 from app.agent.graph import ChatModel, build_agent_graph
 from app.agent.title_generator import TitleModel, build_default_title_model
-from app.api import actions, auth, conversations
+from app.api import actions, auth, conversations, internal_rules
 from app.auth.session_store import SessionStore
 from app.clients.localhub import LocalHubClient
+from app.clients.rule_snapshot import RuleSnapshotClient
 from app.config import Settings
 from app.rag import HybridRulesRetriever, RuleSearcher
+from app.rag.snapshot import ManagedRuleSnapshotStore
+from app.rag.sync import RuleSyncCoordinator
 from app.storage.conversations import ConversationStore
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
@@ -110,6 +113,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config = settings if settings is not None else Settings()
         config.agent_sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshots = ManagedRuleSnapshotStore()
         # 启动时创建连接池，关闭服务时统一释放。trust_env=False 表示回环地址直连本机服务
         async with (
             httpx.AsyncClient(
@@ -118,6 +122,8 @@ def create_app(
                 trust_env=False,
                 transport=transport,
             ) as client,
+            aclosing(RuleSnapshotClient(config, snapshots, transport=transport)) as snapshot_client,
+            aclosing(RuleSyncCoordinator(config, snapshots)) as rule_sync,
             aiosqlite.connect(config.agent_sqlite_path) as database,
             aiosqlite.connect(config.agent_sqlite_path) as checkpoint_database,
         ):
@@ -129,6 +135,7 @@ def create_app(
             ):
                 pass
             app.state.settings = config
+            app.state.rule_sync = rule_sync
             app.state.http_client = client
             app.state.session_store = SessionStore()
             app.state.localhub_client = LocalHubClient(client)
@@ -142,7 +149,9 @@ def create_app(
                 else (build_default_title_model(config) if chat_model is None else None)
             )
             app.state.active_conversations = set()
-            default_retriever = HybridRulesRetriever(config) if rule_searcher is None else None
+            default_retriever = (
+                HybridRulesRetriever(config, snapshot_client=snapshot_client) if rule_searcher is None else None
+            )
             app.state.rule_searcher = default_retriever if rule_searcher is None else rule_searcher
             try:
                 yield
@@ -154,6 +163,7 @@ def create_app(
     app.include_router(auth.router)
     app.include_router(conversations.router)
     app.include_router(actions.router)
+    app.include_router(internal_rules.router)
     static_files = NoCacheStaticFiles(directory=STATIC_DIR)
     app.mount("/static", static_files, name="static")
     app.mount("/assistant/static", static_files, name="assistant-static")

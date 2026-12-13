@@ -929,3 +929,116 @@ CREATE TABLE IF NOT EXISTS hot_command_result (
     KEY idx_hot_result_sync (redis_synced, session_id, stream_offset),
     CONSTRAINT fk_hot_result_session FOREIGN KEY (session_id) REFERENCES hot_session_control(session_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS rule_sync_cursor (
+    id TINYINT PRIMARY KEY CHECK (id = 1),
+    current_revision BIGINT NOT NULL DEFAULT 0,
+    last_synced_revision BIGINT NOT NULL DEFAULT 0,
+    active_task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    CHECK (last_synced_revision >= 0 AND current_revision >= last_synced_revision),
+    CHECK (active_task_id IS NULL OR current_revision > last_synced_revision)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO rule_sync_cursor (id, current_revision, last_synced_revision) VALUES (1, 0, 0);
+
+CREATE TABLE IF NOT EXISTS rule_document (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    doc_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    title VARCHAR(160) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    active_version_id BIGINT NULL,
+    latest_version_no INT NOT NULL,
+    draft_replays JSON NOT NULL DEFAULT (JSON_OBJECT()) COMMENT '相同正文复用旧版本时记录请求与版本的对应关系',
+    created_by BIGINT NOT NULL,
+    updated_by BIGINT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    CHECK (doc_id REGEXP '^[a-z0-9][a-z0-9_-]*$' AND CHAR_LENGTH(title) > 0),
+    CHECK (latest_version_no > 0 AND JSON_TYPE(draft_replays) = 'OBJECT'),
+    CHECK ((status = 'ACTIVE' AND active_version_id IS NOT NULL) OR
+           (status IN ('DRAFT_ONLY','ARCHIVED') AND active_version_id IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS rule_document_version (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    document_id BIGINT NOT NULL,
+    version_no INT NOT NULL,
+    title VARCHAR(160) NOT NULL,
+    markdown_content MEDIUMTEXT NOT NULL,
+    content_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    chunk_count INT NOT NULL,
+    chunk_manifest_json JSON NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    active_marker TINYINT GENERATED ALWAYS AS (IF(status = 'ACTIVE', 1, NULL)) STORED,
+    rollback_from_version_no INT NULL,
+    created_by BIGINT NOT NULL,
+    request_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    request_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    UNIQUE (document_id, version_no),
+    UNIQUE (document_id, active_marker),
+    UNIQUE (created_by, request_id),
+    FOREIGN KEY (document_id) REFERENCES rule_document(id),
+    CHECK (version_no > 0 AND CHAR_LENGTH(title) > 0),
+    CHECK (OCTET_LENGTH(markdown_content) BETWEEN 1 AND 65536),
+    CHECK (content_sha256 REGEXP '^[0-9a-f]{64}$'),
+    CHECK (chunk_count BETWEEN 1 AND 128 AND JSON_TYPE(chunk_manifest_json) = 'ARRAY'
+           AND JSON_LENGTH(chunk_manifest_json) = chunk_count),
+    CHECK (status IN ('DRAFT','PUBLISHING','ACTIVE','SUPERSEDED','FAILED','CANCELLED')),
+    CHECK ((rollback_from_version_no IS NULL AND request_id IS NOT NULL AND request_sha256 IS NOT NULL
+            AND request_sha256 REGEXP '^[0-9a-f]{64}$') OR
+           (rollback_from_version_no IS NOT NULL AND rollback_from_version_no BETWEEN 1 AND version_no - 1
+            AND request_id IS NULL AND request_sha256 IS NULL AND status <> 'DRAFT'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS rule_sync_task (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    sync_revision BIGINT NOT NULL UNIQUE,
+    base_revision BIGINT NOT NULL,
+    operation_type VARCHAR(16) NOT NULL,
+    document_id BIGINT NULL,
+    target_version_id BIGINT NULL,
+    status VARCHAR(16) NOT NULL,
+    snapshot_manifest_json JSON NOT NULL,
+    snapshot_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    index_profile VARCHAR(255) NOT NULL,
+    point_manifest_json JSON NULL,
+    ingest_summary_json JSON NULL,
+    created_by BIGINT NOT NULL,
+    request_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    request_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    control_requests JSON NOT NULL,
+    attempt_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    attempt_count INT NOT NULL DEFAULT 0,
+    max_attempts INT NOT NULL DEFAULT 5,
+    lease_until DATETIME(3) NULL,
+    next_retry_at DATETIME(3) NULL,
+    error_code VARCHAR(64) NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    finished_at DATETIME(3) NULL,
+    UNIQUE (created_by, request_id),
+    FOREIGN KEY (document_id) REFERENCES rule_document(id),
+    FOREIGN KEY (target_version_id) REFERENCES rule_document_version(id),
+    CHECK (base_revision >= 0 AND sync_revision > base_revision),
+    CHECK ((operation_type IN ('PUBLISH','ROLLBACK') AND document_id IS NOT NULL AND target_version_id IS NOT NULL)
+        OR (operation_type = 'ARCHIVE' AND document_id IS NOT NULL AND target_version_id IS NULL)
+        OR (operation_type = 'RECONCILE' AND document_id IS NULL AND target_version_id IS NULL)),
+    CHECK (status IN ('PENDING','RUNNING','RETRY_WAIT','SUCCEEDED','FAILED','CANCELLED')),
+    CHECK (request_sha256 REGEXP '^[0-9a-f]{64}$' AND snapshot_sha256 REGEXP '^[0-9a-f]{64}$'),
+    CHECK (CHAR_LENGTH(index_profile) > 0 AND JSON_TYPE(snapshot_manifest_json) = 'ARRAY'
+           AND JSON_LENGTH(snapshot_manifest_json) BETWEEN 1 AND 32),
+    CHECK (JSON_TYPE(control_requests) = 'OBJECT'),
+    CHECK (max_attempts = 5 AND attempt_count BETWEEN 0 AND max_attempts),
+    CHECK ((status = 'RUNNING' AND lease_until IS NOT NULL AND attempt_id IS NOT NULL AND attempt_count > 0)
+        OR (status <> 'RUNNING' AND lease_until IS NULL AND attempt_id IS NULL)),
+    CHECK ((status = 'RETRY_WAIT') = (next_retry_at IS NOT NULL)),
+    CHECK (status NOT IN ('PENDING','RETRY_WAIT') OR attempt_count < max_attempts),
+    CHECK ((status IN ('SUCCEEDED','FAILED','CANCELLED')) = (finished_at IS NOT NULL)),
+    CHECK ((status IN ('FAILED','RETRY_WAIT')) = (error_code IS NOT NULL)),
+    CHECK ((status = 'SUCCEEDED' AND point_manifest_json IS NOT NULL AND ingest_summary_json IS NOT NULL
+            AND JSON_TYPE(point_manifest_json) = 'ARRAY' AND JSON_LENGTH(point_manifest_json) BETWEEN 1 AND 512
+            AND JSON_TYPE(ingest_summary_json) = 'OBJECT') OR
+           (status <> 'SUCCEEDED' AND point_manifest_json IS NULL AND ingest_summary_json IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

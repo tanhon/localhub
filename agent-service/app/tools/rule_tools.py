@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, ValidationError, field_validator
 
-from app.rag import RetrievalTrace, RuleSearchUnavailableError, TraceableRuleSearcher
+from app.rag import HybridRulesRetriever, RetrievalTrace, RuleSearchUnavailableError, TraceableRuleSearcher
 from app.tools.read_tools import ToolArguments, _argument_error, _tool_error
 
 if TYPE_CHECKING:
@@ -62,8 +62,12 @@ async def execute_rule_tool_with_trace(
     trace = None
     try:
         if isinstance(runtime.rule_searcher, TraceableRuleSearcher):
+            options = {}
+            if isinstance(runtime.rule_searcher, HybridRulesRetriever):
+                options["snapshot_pin"] = runtime.rule_snapshot_pin
             outcome = await runtime.rule_searcher.search_with_trace(
                 params.query, top_k=top_k, min_score=runtime.rule_min_score, budget_seconds=remaining_turn_budget,
+                **options,
             )
             hits, trace = outcome.hits, outcome.telemetry
         else:

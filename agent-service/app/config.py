@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     localhub_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8080")
     qdrant_url: HttpUrl = HttpUrl("http://127.0.0.1:6333")
     qdrant_collection: str = "localhub_rules"
+    rule_source_mode: Literal["files", "managed"] = "files"
+    qdrant_managed_collection: str = "localhub_rules_managed"
+    localhub_internal_token: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    rule_sync_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
     agent_sqlite_path: Path = Path("data/agent_service.sqlite3")
     dashscope_base_url: HttpUrl | None = None
     dashscope_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)

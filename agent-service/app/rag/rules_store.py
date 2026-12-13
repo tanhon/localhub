@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import batched
 from math import ceil, isfinite
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
@@ -241,7 +242,7 @@ def _format_candidates(points: Sequence[models.ScoredPoint]) -> list[DenseCandid
         source = payload["source"]
         if not all(isinstance(value, str) and value.strip() for value in (text, title, source)):
             raise ValueError("规则切片字段无效")
-        point_id = point.id
+        point_id = payload.get("logical_point_id", point.id)
         if not (
             type(point_id) is int
             or isinstance(point_id, UUID)
@@ -265,6 +266,79 @@ def _format_candidates(points: Sequence[models.ScoredPoint]) -> list[DenseCandid
     return hits
 
 
+def create_async_qdrant_client(settings: Settings) -> AsyncQdrantClient:
+    return AsyncQdrantClient(
+        url=str(settings.qdrant_url),
+        trust_env=False,
+        timeout=ceil(settings.rule_qdrant_timeout_seconds),
+        check_compatibility=False,
+    )
+
+
+class ManagedRulesVectorStore:
+    def __init__(self, client: AsyncQdrantClient, collection: str):
+        self.client = client
+        self.collection = collection
+
+    async def ensure_collection(self) -> None:
+        if not await self.client.collection_exists(self.collection):
+            created = await self.client.create_collection(
+                self.collection,
+                vectors_config=models.VectorParams(size=EMBEDDING_DIMENSIONS, distance=models.Distance.COSINE),
+            )
+            if not created:
+                raise RuntimeError("Qdrant 未确认治理集合创建成功")
+            return
+        vectors = (await self.client.get_collection(self.collection)).config.params.vectors
+        if (not isinstance(vectors, models.VectorParams) or vectors.size != EMBEDDING_DIMENSIONS
+                or vectors.distance != models.Distance.COSINE):
+            raise CollectionConfigError("治理集合必须使用单个未命名的 1024 维 Cosine 向量")
+
+    async def payloads(self, ids: Sequence[str]) -> dict[str, dict]:
+        payloads = {}
+        for batch in batched(ids, 128):
+            points = await self.client.retrieve(
+                self.collection, ids=list(batch), with_vectors=False,
+                with_payload=["content_hash", "logical_point_id", "index_profile", "managed"],
+            )
+            payloads.update((str(p.id), p.payload or {}) for p in points)
+        return payloads
+
+    async def upsert(self, batch: Sequence[tuple[str, RuleChunk]], vectors: list[list[float]], profile: str) -> None:
+        points = [
+            models.PointStruct(id=pid, vector=vector, payload={
+                "managed": True, "index_profile": profile, "logical_point_id": chunk.point_id,
+                "doc_id": chunk.doc_id, "section_anchor": chunk.section_anchor, "chunk_index": chunk.chunk_index,
+                "content_hash": chunk.content_hash, "title": chunk.title, "source": chunk.source, "text": chunk.text,
+            })
+            for (pid, chunk), vector in zip(batch, vectors, strict=True)
+        ]
+        result = await self.client.upsert(self.collection, points=points, wait=True)
+        if result.status != models.UpdateStatus.COMPLETED:
+            raise RuntimeError("Qdrant 未确认治理切片写入完成")
+
+    async def delete_unprotected(self, protected: set[str]) -> int:
+        offset = None
+        deleted = 0
+        while True:
+            points, offset = await self.client.scroll(
+                self.collection, offset=offset, limit=128, with_payload=["managed"], with_vectors=False,
+                scroll_filter=models.Filter(must=[
+                    models.FieldCondition(key="managed", match=models.MatchValue(value=True)),
+                ]),
+            )
+            stale = [p.id for p in points if (p.payload or {}).get("managed") is True and str(p.id) not in protected]
+            if stale:
+                result = await self.client.delete(
+                    self.collection, points_selector=models.PointIdsList(points=stale), wait=True,
+                )
+                if result.status != models.UpdateStatus.COMPLETED:
+                    raise RuntimeError("Qdrant 未确认治理切片删除完成")
+                deleted += len(stale)
+            if offset is None:
+                return deleted
+
+
 # 异步检索服务类
 class AsyncRulesRetriever:
     def __init__(
@@ -275,15 +349,11 @@ class AsyncRulesRetriever:
         embedder: AsyncDashScopeEmbeddingClient | None = None,
     ) -> None:
         self._settings = settings
-        self._collection_name = settings.qdrant_collection
+        self._collection_name = (settings.qdrant_managed_collection if settings.rule_source_mode == "managed"
+                                 else settings.qdrant_collection)
         self._default_min_score = settings.rule_min_score
         self._owns_client = qdrant_client is None
-        self._client = qdrant_client if qdrant_client is not None else AsyncQdrantClient(
-            url=str(settings.qdrant_url),
-            trust_env=False,
-            timeout=ceil(settings.rule_qdrant_timeout_seconds),
-            check_compatibility=False,
-        )
+        self._client = qdrant_client if qdrant_client is not None else create_async_qdrant_client(settings)
         self._owns_embedder = embedder is None
         self._embedder = embedder
 
@@ -323,7 +393,12 @@ class AsyncRulesRetriever:
         self, query: str, *, limit: int, min_score: float | None | object = _UNSET,
         embedding_timeout: float | None = None, qdrant_timeout: float | None = None,
         deadline: float | None = None,
+        allowed_point_ids: Sequence[str] | None = None,
     ) -> DenseRecallResult:
+        if allowed_point_ids is None and self._settings.rule_source_mode == "managed":
+            raise StageError("qdrant", "QDRANT_INVALID_RESPONSE")
+        if allowed_point_ids is not None and not allowed_point_ids:
+            return DenseRecallResult([], 0, 0)
         threshold = self._default_min_score if min_score is _UNSET else min_score
         start = perf_counter()
         try:
@@ -360,6 +435,8 @@ class AsyncRulesRetriever:
                 response = await self._client.query_points(
                     self._collection_name,
                     query=vector,
+                    query_filter=models.Filter(must=[models.HasIdCondition(has_id=list(allowed_point_ids))])
+                    if allowed_point_ids is not None else None,
                     limit=limit,
                     score_threshold=threshold,
                     with_payload=True,

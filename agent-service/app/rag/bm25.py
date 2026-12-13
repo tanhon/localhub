@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from .chunking import DEFAULT_KNOWLEDGE_DIR, RuleChunk, load_rule_chunks
 from .rules_store import RuleSearchHit
@@ -95,7 +96,7 @@ class BM25Candidate:
 
 class LocalBM25Index:
     def __init__(self, chunks: Sequence[RuleChunk]) -> None:
-        self.chunks_by_id = {chunk.point_id: chunk for chunk in chunks}
+        self.chunks_by_id = MappingProxyType({chunk.point_id: chunk for chunk in chunks})
         if not chunks or len(self.chunks_by_id) != len(chunks):
             raise ValueError("规则切片不能为空，且 ID 必须唯一")
         topics = _TERMS | {_normalize(c.title.split(" / ")[-1]) for c in chunks}

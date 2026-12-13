@@ -476,6 +476,13 @@ def build_agent_graph(
     def prepare_turn(state: AgentState, config: RunnableConfig) -> dict:
         return {**prepare_context(state, config), "rule_turn_budget_remaining": settings.rule_turn_budget_seconds}
 
+    async def finish_turn(state: AgentState, config: RunnableConfig) -> dict:
+        # 与快照切换、GC 在同一事件循环内修改引用计数。
+        runtime = (config.get("configurable") or {}).get("runtime")
+        if isinstance(runtime, AgentRuntimeContext):
+            runtime.rule_snapshot_pin.release()
+        return finalize_response(state, config)
+
     async def call_model(state: AgentState, config: RunnableConfig | None = None) -> dict:
         nonlocal raw_model, bound_model  # 内部函数想修改外层函数的局部变量时必须声明 nonlocal
         node_started = perf_counter()
@@ -592,7 +599,7 @@ def build_agent_graph(
     graph.add_node("prepare_context", prepare_turn)
     graph.add_node("call_model", call_model)
     graph.add_node("run_tools", run_tools)
-    graph.add_node("finalize_response", finalize_response)
+    graph.add_node("finalize_response", finish_turn)
     graph.add_edge(START, "prepare_context")
     graph.add_edge("prepare_context", "call_model")
     graph.add_conditional_edges("call_model", _after_model) 

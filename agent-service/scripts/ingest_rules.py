@@ -59,6 +59,8 @@ def main() -> int:
 
     try:
         settings = Settings()
+        if args.query is None and settings.qdrant_collection == settings.qdrant_managed_collection:
+            raise CollectionConfigError("拒绝导入治理集合：QDRANT_COLLECTION 与 QDRANT_MANAGED_COLLECTION 同名。")
         with DashScopeEmbeddingClient(settings) as embedder, closing(create_qdrant_client(settings)) as client:
             store = RulesVectorStore(client, settings.qdrant_collection)
             if args.query is None:

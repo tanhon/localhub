@@ -8,6 +8,7 @@ from langgraph.graph.message import add_messages
 from app.agent.trace import TraceCollector
 from app.clients.localhub import LocalHubClient
 from app.rag import RuleSearcher
+from app.rag.snapshot import RuleSnapshotPin
 
 # 上次展示的活动候选
 class CandidateActivity(TypedDict):
@@ -84,6 +85,7 @@ class AgentRuntimeContext:
     trace_collector: TraceCollector | None = None
     recent_actions: tuple[RecentActionSummary, ...] = ()
     recent_actions_incomplete: bool = False
+    rule_snapshot_pin: RuleSnapshotPin = field(default_factory=RuleSnapshotPin, repr=False, compare=False)
 
 # 包含需要追踪的信息，所有的节点都能读取和更新这个中心状态
 class AgentState(TypedDict):

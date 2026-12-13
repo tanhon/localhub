@@ -13,6 +13,8 @@ public enum ErrorCode {
     FORBIDDEN(403, "没有操作权限"),
     NOT_FOUND(404, "请求的资源不存在"),
     CONFLICT(409, "数据状态冲突"),
+    PAYLOAD_TOO_LARGE(413, "请求内容过大"),
+    UNPROCESSABLE_ENTITY(422, "请求内容不符合规则"),
     INTERNAL_SERVER_ERROR(500, "服务器内部错误"),
     SERVICE_UNAVAILABLE(503, "服务暂时不可用，请稍后重试");
 

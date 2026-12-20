@@ -10,6 +10,20 @@ from pathlib import Path
 
 
 SOURCE = "localhub"
+SECRET_YML = Path(__file__).resolve().parent.parent / "application-secret.yml"
+
+
+def load_local_db_defaults():
+    user = os.environ.get("LOCALHUB_DB_USERNAME")
+    pwd = os.environ.get("LOCALHUB_DB_PASSWORD")
+    if (not user or not pwd) and SECRET_YML.is_file():
+        for raw in SECRET_YML.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if line.startswith("LOCALHUB_DB_USERNAME:") and not user:
+                user = line.split(":", 1)[1].strip().strip("\"'")
+            elif line.startswith("LOCALHUB_DB_PASSWORD:") and not pwd:
+                pwd = line.split(":", 1)[1].strip().strip("\"'")
+    return user, pwd
 HOTSPOTS = """
 SELECT s.id, s.capacity, s.remaining_capacity,
        (SELECT COUNT(*) FROM reservation_order r
@@ -32,9 +46,12 @@ WHERE session_id=5375 AND status='EXPIRED';
 
 
 def main():
+    default_user, default_pwd = load_local_db_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-schema", default=SOURCE,
+                        help="Source seeded database to clone (default: localhub)")
     parser.add_argument("--port", type=int, default=3306)
-    parser.add_argument("--user", default=os.environ.get("LOCALHUB_DB_USERNAME"))
+    parser.add_argument("--user", default=default_user)
     parser.add_argument("--login-path", help="MySQL credentials saved with mysql_config_editor")
     parser.add_argument("--refresh-test-hotspots", action="store_true",
                         help="Restore test waiters and refresh expired test windows in the clone")
@@ -44,11 +61,11 @@ def main():
     if args.login_path:
         connection.append(f"--login-path={args.login_path}")
     connection.extend(("--host=127.0.0.1", f"--port={args.port}", "--default-character-set=utf8mb4"))
-    if args.user:
+    if args.user and not args.login_path:
         connection.append(f"--user={args.user}")
     env = os.environ.copy()
-    if "LOCALHUB_DB_PASSWORD" in env and not args.login_path:
-        env["MYSQL_PWD"] = env["LOCALHUB_DB_PASSWORD"]
+    if default_pwd and not args.login_path and "MYSQL_PWD" not in env:
+        env["MYSQL_PWD"] = default_pwd
 
     def mysql(sql, schema=None):
         command = ["mysql", *connection, "--batch", "--skip-column-names"]
@@ -60,15 +77,18 @@ def main():
     source_check = HOTSPOTS
     if args.refresh_test_hotspots:
         source_check = HOTSPOTS.replace("w.status='WAITING'", "w.status IN ('WAITING', 'EXPIRED')")
-    if mysql(source_check, SOURCE) != EXPECTED:
-        raise SystemExit("The source hotspots do not match the expected seed data.")
+    if mysql(source_check, args.source_schema) != EXPECTED:
+        raise SystemExit(
+            f"The source hotspots in `{args.source_schema}` do not match expected seed data. "
+            "Run `python scripts/seed-baseline-data.py` first."
+        )
 
     target = "localhub_bench_" + uuid.uuid4().hex[:12]
     with tempfile.TemporaryDirectory(prefix="localhub-bench-dump-") as directory:
         dump = Path(directory, "snapshot.sql")
         subprocess.run(["mysqldump", *connection, "--single-transaction", "--quick",
                         "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF",
-                        f"--result-file={dump}", SOURCE], env=env, check=True)
+                        f"--result-file={dump}", args.source_schema], env=env, check=True)
         with dump.open("rb") as stream:
             if any(re.match(rb"\s*(USE|CREATE\s+DATABASE|DROP\s+DATABASE)\b", line, re.IGNORECASE)
                    for line in stream):

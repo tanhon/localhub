@@ -22,7 +22,7 @@ python scripts/seed-baseline-data.py
 # 2. 打包可执行 Spring Boot Jar（跳过单测以加速构建）
 mvn package -DskipTests
 
-# 3. （可选）40 秒快速冒烟：验证 ADMIN JWT 鉴权、热点场次登记进入 READY、并行采样及资源清理（支持 uv 自动加载 PEP 723 依赖）
+# 3. （可选）45 秒快速冒烟：验证 ADMIN JWT 鉴权、热点场次 READY、同步/异步满额与同账号并发响应分类对账及资源清理（支持 uv 自动加载 PEP 723 依赖）
 uv run --no-project benchmarks/http-hot-reservation/run_benchmark.py --source-schema localhub_seed --smoke-only
 
 # 4. 一键运行完整 27 场次（50/100/200 并发交叉压测 + 同账号并发对账），输出 reproduced_rounds.csv 与 reproduced_summary.csv
@@ -44,4 +44,5 @@ uv run --no-project benchmarks/http-hot-reservation/run_benchmark.py --source-sc
   - `yes95` / `full95`：获准（400 笔）与满额拒绝（1,600 笔）子集的响应 P95（ms）
   - `db` / `sync`：400 笔有效订单全部写入 MySQL 的完成耗时（ms）与全部结果回写至 Redis 的完成耗时（ms）
   - `waits` / `waitMs` / `activity_session`：期间 `Innodb_row_lock_waits` 增量、累计锁等待（ms）及 `performance_schema` 采样的 `activity_session` 表行锁等待峰值
-  - `orders` / `remaining` / `over` / `duplicates`：最终落库有效订单数、剩余名额、超卖数、重复有效订单数
+  - `ACCEPTED` / `CONFIRMED` / `SUCCEEDED` / `FULL` / `DUPLICATE` / `USER_PENDING` / `OTHER409`：各 HTTP 响应状态与拒绝原因计数（`pass=1` 要求 `OTHER409=0` 且各场景响应数与订单、命令结果、Outbox 严格对账）
+  - `orders` / `remaining` / `outbox` / `commands` / `success` / `failed` / `over` / `duplicates`：最终落库有效订单数、剩余名额、Outbox 确认通知事件数、热点命令结果总数/成功数/失败数、超卖数、重复有效订单数

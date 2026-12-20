@@ -68,7 +68,7 @@ flowchart TD
 
 完整聚合实验报告存放在 [`evals/results/`](evals/results/)（仅公开聚合指标与配对统计，不展开留出集单题明细以防盲评污染）。
 
-> **实验快照版本来源说明**：[`evals/results/`](evals/results/) 下三份冻结报告元数据中的 `git_sha: 0b0b2d0` 为实验执行时的父提交 `HEAD`——当时方向 A 混合检索与评测代码（`bm25.py`、`reranker.py`、`retrieval.py`、`retrieval_dev.json`、`retrieval_heldout.json`）在工作区完成后先执行了盲评门禁验收，验收通过后原样提交为 `80a8e59`（早期评测脚本仅读取 `git rev-parse HEAD` 而未记录工作区未提交标记）。复现该组实验请检出 `80a8e59` 或当前 `master`。
+> **实验快照版本来源说明**：[`evals/results/`](evals/results/) 下三份冻结报告元数据中的 `git_sha: 0b0b2d0` 为实验执行时的父提交 `HEAD`——当时方向 A 混合检索与评测代码（`bm25.py`、`reranker.py`、`retrieval.py`、`retrieval_dev.json`、`retrieval_heldout.json`）在工作区完成后先执行了留出集盲评，完成盲评并冻结实验结果后，将对应实现提交为 `80a8e59`（早期评测脚本仅读取 `git rev-parse HEAD` 而未记录工作区未提交标记）。复现该组实验请检出 `80a8e59` 或当前 `master`。
 
 ### 1. 开发集 E0–E6 消融实验（`dev` 44 题 = 28 正例 + 16 负例）
 

@@ -76,6 +76,7 @@ def classify_reply(r: dict) -> str:
     st = str(r.get("status", ""))
     reason = str(r.get("reason", ""))
     msg = str(r.get("msg", ""))
+    hot_raw = msg.split("热点申请未受理：", 1)[1].strip() if "热点申请未受理：" in msg else ""
     if code_http == 202 and st == "ACCEPTED":
         return "ACCEPTED"
     if code_http == 200 and st == "CONFIRMED":
@@ -85,13 +86,18 @@ def classify_reply(r: dict) -> str:
     if code_http == 503 and st == "UNKNOWN":
         return "UNKNOWN"
     if code_http == 409:
-        if reason == "FULL" or "名额不足" in msg or "已满" in msg:
+        if reason == "FULL" or hot_raw == "FULL" or "名额不足" in msg or "已满" in msg:
             return "FULL"
-        if reason == "USER_PENDING":
+        if reason == "USER_PENDING" or hot_raw == "USER_PENDING":
             return "USER_PENDING"
-        if reason == "DUPLICATE" or "重复预约" in msg:
+        if (
+            reason == "DUPLICATE"
+            or "已经预约过该场次" in msg
+            or "重复预约" in msg
+            or "数据已存在，请勿重复提交" in msg
+        ):
             return "DUPLICATE"
-        if "锁" in msg or "繁忙" in msg:
+        if "与其他请求冲突" in msg or "锁" in msg or "繁忙" in msg:
             return "LOCK"
         return "OTHER409"
     if code_http >= 500:
@@ -437,72 +443,111 @@ ORDER BY u.id
                 n, cap, target = custom_load if custom_load else ((50, 10, 1) if special else (2000, 400, 400))
                 sid, gen = new_session(cap, hot)
                 offset = clock_offset_ns()
-                batch_users = users[: 1 if (special and n == 50) else n]
+                batch_users = users[: 1 if special else n]
                 send_client(f"{c} {n} {'B' if hot else 'A'} {sid} {label}\n" + "\n".join(f"{u} {v}" for u, v in batch_users))
                 _, tout_before = recv_json()
 
                 # Launch independent parallel background samplers BEFORE HTTP burst starts
                 stop_evt = threading.Event()
+                http_done_evt = threading.Event()
                 settled_evt = threading.Event()
                 lock_samples: list[tuple[int, dict[str, int]]] = []
                 prog_samples: list[dict[str, object]] = []
+                sampler_errors: list[tuple[str, BaseException]] = []
 
                 def lock_loop() -> None:
-                    with db_conn(schema) as lcn:
-                        while not stop_evt.is_set():
-                            rows_l = q(
-                                lcn,
-                                """SELECT l.OBJECT_NAME, COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID)
-                                   FROM performance_schema.data_lock_waits w
-                                   JOIN performance_schema.data_locks l ON l.ENGINE = w.ENGINE AND l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
-                                   WHERE l.OBJECT_SCHEMA = DATABASE() GROUP BY l.OBJECT_NAME""",
-                            )
-                            lock_samples.append((time.perf_counter_ns(), {str(k): int(v) for k, v in rows_l}))
-                            stop_evt.wait(0.010)
+                    try:
+                        with db_conn(schema) as lcn:
+                            while not stop_evt.is_set():
+                                rows_l = q(
+                                    lcn,
+                                    """SELECT l.OBJECT_NAME, COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID)
+                                       FROM performance_schema.data_lock_waits w
+                                       JOIN performance_schema.data_locks l ON l.ENGINE = w.ENGINE AND l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+                                       WHERE l.OBJECT_SCHEMA = DATABASE() GROUP BY l.OBJECT_NAME""",
+                                )
+                                lock_samples.append((time.perf_counter_ns(), {str(k): int(v) for k, v in rows_l}))
+                                stop_evt.wait(0.010)
+                    except BaseException as exc:
+                        sampler_errors.append(("lock_loop", exc))
+                        stop_evt.set()
+                        settled_evt.set()
 
                 def progress_loop() -> None:
-                    with db_conn(schema) as pcn:
-                        while not stop_evt.is_set():
-                            orders_cnt, res_cnt, unsynced_cnt, succ_cnt = q(
-                                pcn,
-                                """SELECT (SELECT COUNT(*) FROM reservation_order WHERE session_id=%s AND status='CONFIRMED'),
-                                          COUNT(*), COUNT(IF(redis_synced=0,1,NULL)), COUNT(IF(status='SUCCEEDED',1,NULL))
-                                   FROM hot_command_result WHERE session_id=%s AND generation=%s AND command_type='RESERVE'""",
-                                (sid, sid, gen),
-                            )[0]
-                            db_ts = time.perf_counter_ns()
-                            r_st = redis_state(sid) if hot else None
-                            end_ts = time.perf_counter_ns()
-                            snap = {
-                                "orders": int(orders_cnt),
-                                "results": int(res_cnt),
-                                "unsynced": int(unsynced_cnt),
-                                "success": int(succ_cnt),
-                                "db_ns": db_ts,
-                                "redis": r_st,
-                                "ns": end_ts,
-                            }
-                            prog_samples.append(snap)
-                            if snap["orders"] == target and (
-                                not hot or (snap["success"] == target and snap["unsynced"] == 0 and redis_clear(r_st, gen, cap - target))
-                            ):
-                                settled_evt.set()
-                            stop_evt.wait(0.025)
+                    try:
+                        with db_conn(schema) as pcn:
+                            while not stop_evt.is_set():
+                                orders_cnt, res_cnt, unsynced_cnt, succ_cnt = q(
+                                    pcn,
+                                    """SELECT (SELECT COUNT(*) FROM reservation_order WHERE session_id=%s AND status='CONFIRMED'),
+                                              COUNT(*), COUNT(IF(redis_synced=0,1,NULL)), COUNT(IF(status='SUCCEEDED',1,NULL))
+                                       FROM hot_command_result WHERE session_id=%s AND generation=%s AND command_type='RESERVE'""",
+                                    (sid, sid, gen),
+                                )[0]
+                                db_ts = time.perf_counter_ns()
+                                r_st = redis_state(sid) if hot else None
+                                end_ts = time.perf_counter_ns()
+                                snap = {
+                                    "orders": int(orders_cnt),
+                                    "results": int(res_cnt),
+                                    "unsynced": int(unsynced_cnt),
+                                    "success": int(succ_cnt),
+                                    "db_ns": db_ts,
+                                    "redis": r_st,
+                                    "ns": end_ts,
+                                }
+                                prog_samples.append(snap)
+                                if (
+                                    http_done_evt.is_set()
+                                    and snap["orders"] == target
+                                    and (not hot or (snap["success"] == target and snap["unsynced"] == 0 and redis_clear(r_st, gen, cap - target)))
+                                ):
+                                    settled_evt.set()
+                                stop_evt.wait(0.025)
+                    except BaseException as exc:
+                        sampler_errors.append(("progress_loop", exc))
+                        stop_evt.set()
+                        settled_evt.set()
 
-                t_lock = threading.Thread(target=lock_loop, daemon=True)
-                t_prog = threading.Thread(target=progress_loop, daemon=True)
+                t_lock = threading.Thread(target=lock_loop, name=f"lock-sampler-{label}", daemon=True)
+                t_prog = threading.Thread(target=progress_loop, name=f"prog-sampler-{label}", daemon=True)
                 t_lock.start()
                 t_prog.start()
+                startup_deadline = time.monotonic() + 5.0
                 while not (lock_samples and prog_samples):
+                    if sampler_errors:
+                        stop_evt.set()
+                        src_name, err = sampler_errors[0]
+                        raise RuntimeError(f"Background sampler {src_name} failed during startup on {label}: {err}") from err
+                    if not t_lock.is_alive() or not t_prog.is_alive():
+                        stop_evt.set()
+                        raise RuntimeError(
+                            f"Background sampler exited before initial sample on {label} "
+                            f"(lock_alive={t_lock.is_alive()}, prog_alive={t_prog.is_alive()})"
+                        )
+                    if time.monotonic() >= startup_deadline:
+                        stop_evt.set()
+                        raise TimeoutError(
+                            f"Timed out waiting 5.0s for background samplers on {label} "
+                            f"(lock_samples={len(lock_samples)}, prog_samples={len(prog_samples)})"
+                        )
                     time.sleep(0.005)
 
                 c_pre = global_counters(cn)
                 send_client("go")
                 t0, t1 = recv_json()
+                http_done_evt.set()
                 c_http = global_counters(cn)
                 if not settled_evt.wait(60.0):
                     stop_evt.set()
+                    if sampler_errors:
+                        src_name, err = sampler_errors[0]
+                        raise RuntimeError(f"Background sampler {src_name} failed during {label}: {err}") from err
                     raise RuntimeError(f"Timed out waiting for DB/Redis settlement on {label}")
+                if sampler_errors:
+                    stop_evt.set()
+                    src_name, err = sampler_errors[0]
+                    raise RuntimeError(f"Background sampler {src_name} failed during {label}: {err}") from err
                 c_end = global_counters(cn)
                 stop_evt.set()
                 send_client("stop")
@@ -552,6 +597,26 @@ ORDER BY u.id
                         (sid,),
                     )[0][0]
                 )
+                outbox_final = int(
+                    q(
+                        cn,
+                        """SELECT COUNT(*)
+                           FROM outbox_event e
+                           JOIN reservation_order o ON e.dedup_key = CONCAT('RESERVATION_CONFIRMED:', o.id)
+                           WHERE o.session_id=%s""",
+                        (sid,),
+                    )[0][0]
+                )
+                cmd_row = q(
+                    cn,
+                    """SELECT COUNT(*),
+                              COALESCE(SUM(CASE WHEN status='SUCCEEDED' THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN status<>'SUCCEEDED' THEN 1 ELSE 0 END), 0)
+                       FROM hot_command_result
+                       WHERE session_id=%s AND generation=%s AND command_type='RESERVE'""",
+                    (sid, gen),
+                )[0]
+                cmd_total, cmd_succ, cmd_fail = int(cmd_row[0]), int(cmd_row[1]), int(cmd_row[2])
                 active_locks = [(to_ms(ts), mp) for ts, mp in lock_samples if ts >= t0 + offset]
                 sess_lock_peak = max((mp.get("activity_session", 0) for _, mp in active_locks), default=0)
                 hk_peak = max((int(s[1]) for s in jmx_samples), default=0)
@@ -570,7 +635,60 @@ ORDER BY u.id
                             break
                         time.sleep(0.3)
 
-                passed = int(orders_final == target and rem == cap - target and dup == 0 and cats["OTHER5XX"] == 0 and cats["TRANSPORT"] == 0)
+                base_ok = (
+                    sum(cats.values()) == n
+                    and orders_final == target
+                    and rem == cap - target
+                    and dup == 0
+                    and cats["OTHER409"] == 0
+                    and cats["OTHER5XX"] == 0
+                    and cats["TRANSPORT"] == 0
+                    and cats["OTHER"] == 0
+                )
+                if not hot:
+                    if label == "C1-A":
+                        scenario_ok = (
+                            cats["CONFIRMED"] == target
+                            and cats["DUPLICATE"] + cats["LOCK"] == n - target
+                            and cmd_total == 0
+                            and outbox_final == 0
+                        )
+                    else:
+                        scenario_ok = (
+                            cats["CONFIRMED"] == target
+                            and cats["FULL"] == n - target
+                            and cmd_total == 0
+                            and outbox_final == 0
+                        )
+                else:
+                    if label == "C1-B":
+                        scenario_ok = (
+                            cats["ACCEPTED"] >= 1
+                            and cats["ACCEPTED"] + cats["UNKNOWN"] + cats["USER_PENDING"] == n
+                            and cmd_succ == target
+                            and cmd_total == cmd_succ + cmd_fail
+                            and cmd_total >= 1
+                            and outbox_final == target
+                        )
+                    elif label == "C2-B":
+                        scenario_ok = (
+                            cats["ACCEPTED"] + cats["SUCCEEDED"] >= 1
+                            and cats["ACCEPTED"] + cats["SUCCEEDED"] + cats["UNKNOWN"] == n
+                            and cmd_total == 1
+                            and cmd_succ == target
+                            and cmd_fail == 0
+                            and outbox_final == target
+                        )
+                    else:
+                        scenario_ok = (
+                            cats["ACCEPTED"] + cats["UNKNOWN"] == target
+                            and cats["FULL"] == n - target
+                            and cmd_total == target
+                            and cmd_succ == target
+                            and cmd_fail == 0
+                            and outbox_final == target
+                        )
+                passed = int(base_ok and scenario_ok)
                 row = {
                     "label": label,
                     "sid": sid,
@@ -591,14 +709,22 @@ ORDER BY u.id
                     "peak": peak_conc,
                     "ACCEPTED": cats["ACCEPTED"],
                     "CONFIRMED": cats["CONFIRMED"],
+                    "SUCCEEDED": cats["SUCCEEDED"],
                     "FULL": cats["FULL"],
                     "DUPLICATE": cats["DUPLICATE"],
                     "USER_PENDING": cats["USER_PENDING"],
+                    "LOCK": cats["LOCK"],
+                    "OTHER409": cats["OTHER409"],
                     "UNKNOWN": cats["UNKNOWN"],
                     "OTHER5XX": cats["OTHER5XX"],
                     "TRANSPORT": cats["TRANSPORT"],
+                    "OTHER": cats["OTHER"],
                     "orders": orders_final,
                     "remaining": rem,
+                    "outbox": outbox_final,
+                    "commands": cmd_total,
+                    "success": cmd_succ,
+                    "failed": cmd_fail,
                     "duplicates": dup,
                     "over": max(0, orders_final - cap),
                     "db": db_ms,
@@ -620,7 +746,9 @@ ORDER BY u.id
                 }
                 out_rows.append(row)
                 print(
-                    f"[round] {label}: rps={rps:.1f} p95={row['p95']} yes95={row['yes95']} http={http_ms} db={db_ms} sync={sync_ms} waits={row['waits']} pass={passed}",
+                    f"[round] {label}: rps={rps:.1f} p95={row['p95']} yes95={row['yes95']} full95={row['full95']} "
+                    f"http={http_ms} db={db_ms} sync={sync_ms} orders={orders_final} outbox={outbox_final} "
+                    f"FULL={cats['FULL']} DUP={cats['DUPLICATE']} PEND={cats['USER_PENDING']} OTHER409={cats['OTHER409']} pass={passed}",
                     flush=True,
                 )
                 if not passed:
@@ -629,6 +757,10 @@ ORDER BY u.id
             if args.smoke_only:
                 run_round("SMOKE-A", 10, False, custom_load=(20, 10, 10))
                 run_round("SMOKE-B", 10, True, custom_load=(20, 10, 10))
+                run_round("C1-A", 50, False)
+                run_round("C1-B", 50, True)
+                run_round("C2-B", 50, True)
+                send_client("exit")
                 print("[bench] smoke verification passed.", flush=True)
                 return
 

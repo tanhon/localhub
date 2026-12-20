@@ -2,6 +2,8 @@
 
 基于 Spring Boot 4 与 Java 21 的城市活动预约后端服务。系统以 MySQL 作为业务数据的权威来源，使用 Redis Cluster 承载 JWT 撤销、公开读缓存和热点预约预占，使用 RabbitMQ 投递普通候补分配信号，使用 RabbitMQ Stream 顺序受理热点场次命令。
 
+> **子系统导航**：对话式智能活动助手与规则知识库（FastAPI + LangGraph + Hybrid RAG）的完整架构、交互流程、评测数据与运行说明见 **[agent-service/README.md](agent-service/README.md)**。
+
 ## 技术栈
 
 | 分类 | 技术选型 |
@@ -11,8 +13,8 @@
 | 数据持久层 | MySQL、MyBatis-Plus 3.5.17 |
 | 缓存与原子控制 | Redis 8 Cluster、Spring Data Redis（Lettuce）、Lua 脚本 |
 | 异步消息与流 | RabbitMQ 4.x（Spring AMQP）、RabbitMQ Stream（`stream-client` 1.13.1） |
-| 测试与构建 | Maven、JUnit 5、Mockito、MockMvc |
-| Agent 扩展服务 | Python 3.12+、FastAPI、LangGraph、Qdrant（`agent-service/`） |
+| 测试与构建 | Maven、JUnit、Mockito、MockMvc |
+| Agent 扩展服务 | Python 3.12+、FastAPI、LangGraph、Qdrant、BM25（[`agent-service/`](agent-service/README.md)） |
 
 ## 核心功能
 
@@ -21,6 +23,7 @@
 - **高并发热点预约**：支持运行时动态切换读侧和写侧热点名单。热点场次通过 Redis Lua 原子预占、RabbitMQ Stream 持久受理与 MySQL 顺序落库分流峰值，支持在线暂停排空、恢复切代与全链路积压诊断。
 - **可靠异步与死信恢复**：基于 MySQL Outbox 实现站内通知投递与候补名额信号发布，提供人工重试、消费死信归档与单事务人工复核恢复。
 - **身份认证与权限控制**：基于 Spring Security + HS256 JWT，支持 15 分钟短效 Access Token + 14 天 `HttpOnly` Cookie Refresh Token（严格单次轮换与历史令牌复用整链撤销）、账号改密/禁用/角色变更即时失效（`auth_version`）与单枚令牌登出撤销；用户接口按 JWT 身份隔离资源归属，`/api/admin/**` 统一要求 `ADMIN` 角色。
+- **Agent 待确认操作与规则版本治理**：提供 5 分钟有效期的待确认写操作账本（`agent_action`），兼容普通场次同步成单与热点场次 `202 EXECUTING` 异步幂等续传；以 MySQL 维护不可变递增规则文档版本（`ruledocument`），通过短事务受理、事务外调用 Python 生成向量、单提交点切换激活版本实现热发布与回滚。
 
 ## 架构与关键设计
 
@@ -69,13 +72,16 @@ localhub/
 │   ├── outbox/           # 站内通知处理、MQ 发布任务、监控与人工重试
 │   ├── messaging/        # RabbitMQ 拓扑、发布器与消费者监听
 │   ├── notification/     # 站内通知存储与已读状态
-│   └── hotreservation/   # 热点预约写侧（按用户/管理端入口与接口/实现分层）
+│   ├── hotreservation/   # 热点预约写侧（按用户/管理端入口与接口/实现分层）
+│   ├── agentaction/      # Agent 5 分钟待确认操作账本与普通/热点确认状态机
+│   └── ruledocument/     # 平台规则不可变版本管理与跨服务事务外向量同步任务
 ├── src/main/resources/
 │   ├── db/mysql/schema.sql   # 完整表结构、索引、约束与触发器
 │   ├── lua/                  # 缓存失效与热点预约 Lua 脚本
 │   └── mapper/               # MyBatis XML 映射
 ├── scripts/              # Redis Cluster 启动脚本与热点预约隔离验收脚本
-└── agent-service/        # 独立 Python BFF/Agent 扩展目录（与 Java 核心服务解耦）
+├── frontend/             # Vue 3 + TypeScript + Vite 前后端分离主站
+└── agent-service/        # 独立 Python BFF / Agent + Hybrid RAG 子服务（详见该目录 README）
 ```
 
 ## 快速启动
@@ -171,10 +177,44 @@ GET http://127.0.0.1:8080/api/activities?pageNum=1&pageSize=12
 | 热点预约 | `POST /api/hot-sessions/{sessionId}/commands`、`GET /api/hot-sessions/{sessionId}/commands/{requestId}` | 登录用户 |
 | 热点运维与诊断 | `PUT/DELETE /api/admin/hot-sessions/{sessionId}`、`POST .../pause\|resume`、`GET .../publish-backlog` | `ADMIN` |
 | Outbox 与死信恢复 | `GET /api/admin/outbox-events/{eventId}`、`POST .../retry`、`GET /api/admin/waitlist-failures`、`POST /api/admin/waitlist-failures/{eventId}/recover` | `ADMIN` |
+| Agent 待确认操作 | `POST /api/agent-actions/prepare`、`GET /api/agent-actions/{actionId}`、`POST .../confirm`、`POST .../reject` | 登录用户 |
+| 规则版本治理 | `GET/POST /api/admin/rules`、`POST /api/admin/rules/{docKey}/publish\|rollback\|archive`、`GET /internal/v1/rules/active` | `ADMIN` / 内部令牌 |
+
+## 压测与异步调优实测
+
+### 1. 普通同步预约 vs 热点异步预约同口径 HTTP 对照压测
+
+- **测试环境**：单机 Windows 11（i9-14900HX / 32 GiB），OpenJDK 21、MySQL 9.7（`innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`，克隆 **224,702 行**隔离业务库）、3 主节点 Redis Cluster（`appendfsync always`）、3 节点 RabbitMQ Stream（3 副本）；Spring Boot 单实例（Tomcat `max-threads=200`，Hikari `maximum-pool-size=10`），独立 Java 21 HTTP/1.1 Keep-Alive 压测客户端。
+- **对照口径**：统一携带真实 JWT 经完整鉴权与 Redis 撤销校验，每档并发由 **2,000 名独立用户争抢同一场次 400 个席位**，每档 1 轮预热 + 3 轮正式压测取中位数（累计 27 个独立场次、48,150 次请求）：
+
+| 并发档位与方案 | HTTP 入口吞吐 (req/s) | 接口 P95 (ms) | 获准 400 单 P95 (ms) | InnoDB 行锁等待 (次) | 400 单全部落库耗时 (s) | 最终对账 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 50 并发 · 同步直写 (`POST /api/reservations`) | 517.17 | 382.98 | 435.78 | 1,999 | 3.05 | 400 单 / 0 超卖 |
+| 50 并发 · 热点异步 (`POST /api/hot-sessions/...`) | **3,491.76** | **28.40** | **31.45** | **17** | 4.30 | 400 单 / 0 超卖 |
+| 100 并发 · 同步直写 | 535.36 | 729.15 | 742.80 | 1,999 | 2.90 | 400 单 / 0 超卖 |
+| 100 并发 · 热点异步 | **4,438.04** | **42.21** | **52.37** | **17** | 4.50 | 400 单 / 0 超卖 |
+| 200 并发 · 同步直写 | 520.83 | 1,505.16 | 1,554.38 | 1,999 | 3.06 | 400 单 / 0 超卖 |
+| 200 并发 · 热点异步 | **4,573.49** | **66.16** | **84.85** | **18** | **4.65** | 400 单 / 0 超卖 |
+
+- **同账号并发幂等专项**：额外执行普通接口同账号 50 并发、热点接口同账号 50 个不同 `requestId` 并发、热点接口同账号 50 次相同 `requestId` 重放三组实验，最终均收敛为 **1 笔有效订单，0 超卖、0 重复有效订单**。
+
+### 2. 异步状态回写积压与退票候补补位调优
+
+针对消费落库完成后 Redis 状态回写积压与退票空位补位滞后的问题，将热点维护调度间隔从 `1000 ms` 调优至 `250 ms`（线上默认进一步设为 `150 ms`），MySQL 同步标记改为批量回写（单轮上限 `100 → 256` 条），单次维护命令支持批量候补补位（上限 `8` 单）。在 128 线程 Service 层压测（3 轮中位数）下：
+
+| 指标 | 调优前 | 调优后 | 变化 |
+| --- | ---: | ---: | ---: |
+| 1,040 条结果全量回写至 Redis 耗时 | 16.73 s | **7.51 s** | `-55.1%` |
+| 16 个退票席位候补全部补满耗时 | 16.43 s | **0.84 s** | `-94.9%` |
+
+### 3. 已知边界与技术取舍
+
+- **入口响应与总落库耗时的权衡**：同步方案返回 `200 CONFIRMED` 代表订单已落库，但 2,000 个请求在单场次行锁与 10 连接池上严重排队（`P95 1,505 ms`）；热点方案返回 `202 ACCEPTED` 代表名额已在 Redis 原子预占并写入三副本 Stream，后台单活消费者需顺序写订单、`hot_command_result` 与确认 `outbox_event`，因此 400 单全部落库耗时由 `3.06 s` 增至 `4.65 s`——以约 `1.59 s` 的后台异步收敛延迟换取高峰期入口低延迟和数据库锁竞争消除。
+- **热点 HTTP 入口并非零数据库访问**：每次请求在 Lua 准入前仍执行 JWT `auth_version` 校验及热点场次控制态/历史结果只读查询，叠加本机共用 CPU 与磁盘同步刷盘，100 → 200 并发已接近单实例吞吐拐点；上述数据用于同环境架构方案对照，不等同于多机分布式部署的容量上限。
 
 ## 测试与实测验证
 
-- **单元与 MVC 测试**：全仓 `mvn test` 共 **1,226 项**，零告警、零失败通过。
+- **单元与 MVC 测试**：全仓 `mvn test` 共 **1,466 项**，零失败通过。
 - **真实中间件集成验收**：
   - **Outbox 与候补链路**：真实 MySQL + RabbitMQ 验证 120 项集成用例，覆盖并发发布、确定性坏载荷收敛、死信归档与管理员单事务恢复。
   - **热点预约写侧**：独立 MySQL + 三节点 Redis Cluster + 三副本 RabbitMQ Stream 验证两实例接管、暂停屏障、Redis 丢键恢复与并发调参（`python scripts/run-hot-reservation-tests.py`）。

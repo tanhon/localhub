@@ -68,6 +68,8 @@ flowchart TD
 
 完整聚合实验报告存放在 [`evals/results/`](evals/results/)（仅公开聚合指标与配对统计，不展开留出集单题明细以防盲评污染）。
 
+> **实验快照版本来源说明**：[`evals/results/`](evals/results/) 下三份冻结报告元数据中的 `git_sha: 0b0b2d0` 为实验执行时的父提交 `HEAD`——当时方向 A 混合检索与评测代码（`bm25.py`、`reranker.py`、`retrieval.py`、`retrieval_dev.json`、`retrieval_heldout.json`）在工作区完成后先执行了盲评门禁验收，验收通过后原样提交为 `80a8e59`（早期评测脚本仅读取 `git rev-parse HEAD` 而未记录工作区未提交标记）。复现该组实验请检出 `80a8e59` 或当前 `master`。
+
 ### 1. 开发集 E0–E6 消融实验（`dev` 44 题 = 28 正例 + 16 负例）
 
 按题共享查询向量对比各检索组件贡献（详见 [`evals/results/dev-ablation-e0-e6.md`](evals/results/dev-ablation-e0-e6.md)）：
@@ -82,7 +84,9 @@ flowchart TD
 | `E5` | **混合召回 + `qwen3-rerank`**（线上候选，双路并集召回 `98.2%`） | **67.9%** | **92.9%** | **0.801** | **50.0%** |
 | `E6` | 全语料 17 切片直接送入重排（小语料上限参照组） | 71.4% | 96.4% | 0.833 | 50.0% |
 
-> `E3` 证明 RRF 融合将 Top-4 召回率从纯向量的 `73.2%` / 纯 BM25 的 `66.1%` 提升至 `89.3%`（双路并集召回达 `98.2%`），但未重排时越界空召回跌至 `25.0%`；引入重排序与 `0.40` 分数门槛（`E5`）同时拉升了首条命中率与越界过滤；相比全量直排（`E6`），`E5` 保持固定候选窗口（Top-8），在规则规模增长时具备可控的重排 Token 成本。
+> **消融观察与 BM25 独立收益边界**：
+> 1. 在**未引入重排**时，双路混合检索（`E3`）将 Top-4 召回率从纯向量的 `73.2%` / 纯 BM25 的 `66.1%` 提升至 `89.3%`（双路并集召回 `98.2%`），但越界空召回跌至 `25.0%`；引入重排序与 `0.40` 分数门槛（`E5`）后同时拉升了首条命中率与越界过滤。
+> 2. 在**引入重排后**，`E4`（纯向量 Top-8 + 重排）与 `E5`（混合召回 + 重排）在当前开发集四项主要指标上持平（留出集上 `bm25_unique_hits = 0`），原因在于当前规则库仅有 **17 个切片**，纯向量 Top-8 已覆盖了绝大多数候选（留出集 `dense_recall_at_8 = 97.4%`）。当前保留 BM25 + RRF 主要用于：① 向量服务异常时提供零外部网络依赖的本地词法召回降级通道；② 为后续规则库扩展至百/千切片级（Top-8 无法再近似覆盖全库）预留精确术语召回通路。在当前 17 切片规模下，重排序（Rerank）贡献了主要精排增益，BM25 在重排之上的独立增量收益仍需在更大语料规模下验证。
 
 ### 2. 留出集单次盲评检索质量（`heldout` 68 题 = 38 正例 + 30 负例，零 `family_id` 重叠）
 
@@ -178,6 +182,6 @@ uv run --locked python scripts/smoke_check.py
 uv run --locked python scripts/run_retrieval_evals.py --ablation-dev --out-dir evals/results
 uv run --locked python scripts/run_retrieval_evals.py --latency-benchmark --out-dir evals/results
 
-# 运行 28 题端到端沙盒评测（默认评估 dev 分集）
-uv run --locked python scripts/run_evals.py --split dev
+# 运行 28 题端到端沙盒评测（--split all 运行完整 28 题；日常调优用 --split dev 仅运行 18 道开发集）
+uv run --locked python scripts/run_evals.py --split all
 ```

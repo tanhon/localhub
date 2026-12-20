@@ -48,8 +48,8 @@ WHERE session_id=5375 AND status='EXPIRED';
 def main():
     default_user, default_pwd = load_local_db_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-schema", default=SOURCE,
-                        help="Source seeded database to clone (default: localhub)")
+    parser.add_argument("--source-schema", default=None,
+                        help="Source seeded database to clone (auto-selects localhub_seed if present, else localhub)")
     parser.add_argument("--port", type=int, default=3306)
     parser.add_argument("--user", default=default_user)
     parser.add_argument("--login-path", help="MySQL credentials saved with mysql_config_editor")
@@ -74,13 +74,18 @@ def main():
         return subprocess.run(command, input=sql, capture_output=True, text=True, encoding="utf-8",
                               env=env, check=True).stdout.strip()
 
+    source_schema = args.source_schema
+    if not source_schema:
+        has_seed = mysql("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='localhub_seed'")
+        source_schema = "localhub_seed" if has_seed == "1" else SOURCE
+
     source_check = HOTSPOTS
     if args.refresh_test_hotspots:
         source_check = HOTSPOTS.replace("w.status='WAITING'", "w.status IN ('WAITING', 'EXPIRED')")
-    if mysql(source_check, args.source_schema) != EXPECTED:
+    if mysql(source_check, source_schema) != EXPECTED:
         raise SystemExit(
-            f"The source hotspots in `{args.source_schema}` do not match expected seed data. "
-            "Run `python scripts/seed-baseline-data.py` first."
+            f"The source hotspots in `{source_schema}` do not match expected seed data. "
+            "Run `python scripts/seed-baseline-data.py` first (creates isolated `localhub_seed`)."
         )
 
     target = "localhub_bench_" + uuid.uuid4().hex[:12]
@@ -88,7 +93,7 @@ def main():
         dump = Path(directory, "snapshot.sql")
         subprocess.run(["mysqldump", *connection, "--single-transaction", "--quick",
                         "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF",
-                        f"--result-file={dump}", args.source_schema], env=env, check=True)
+                        f"--result-file={dump}", source_schema], env=env, check=True)
         with dump.open("rb") as stream:
             if any(re.match(rb"\s*(USE|CREATE\s+DATABASE|DROP\s+DATABASE)\b", line, re.IGNORECASE)
                    for line in stream):

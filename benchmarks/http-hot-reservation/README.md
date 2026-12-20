@@ -6,8 +6,8 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `Load.java` | 独立 Java 21 `HttpClient`（HTTP/1.1 Keep-Alive）并发发压与 JMX 采样客户端，按轮预签发真实 HS256 JWT、分批预热连接并记录每笔请求的纳秒级起止时间与响应载荷 |
-| `run_benchmark.py` | 端到端隔离环境编排器：克隆隔离 MySQL 库、拉起 3 节点 Redis Cluster（`7401–7403`，`appendfsync always`）与 3 节点 RabbitMQ Stream（`15552–15554`，3 副本）、启动独立 Spring Boot 实例（`18080`）、交叉执行 27 轮实验、完成数据库与 Redis 对账并在退出时自动销毁全部临时资源 |
+| `Load.java` | 独立 Java 21 `HttpClient`（HTTP/1.1 Keep-Alive）并发发压与 JMX 采样客户端，直接复用后端 `JwtTokenIssuer` 统一签发压测用户与 `ADMIN` 管理端 JWT、分批预热连接并记录每笔请求的纳秒级起止时间与响应载荷 |
+| `run_benchmark.py` | 端到端隔离环境编排器：克隆隔离 MySQL 库、拉起 3 节点 Redis Cluster（`7401–7403`，`appendfsync always`）与 3 节点 RabbitMQ Stream（`15552–15554`，3 副本）、启动独立 Spring Boot 实例（`18080`），在发压期间**并行独立采样** HTTP 完成、MySQL 落库完成、Redis 回写结算与 InnoDB 行锁等待，输出单轮明细与 `median/min/max` 汇总 CSV，并在退出时自动销毁全部临时资源 |
 | `results/rounds.csv` | 全部 27 个场次（6 组预热 `*W` + 18 组正式轮次 `A50/B50/A100/B100/A200/B200` + 3 组同账号 50 并发正确性实验 `C1-A/C1-B/C2-B`）的单轮原始统计 |
 | `results/summary.csv` | 6 组并发梯度在 3 轮正式测试上的 `median / min / max` 聚合汇总 |
 
@@ -16,20 +16,20 @@
 无需依赖任何私有存量库，在一台干净机器上按以下 4 步即可完整复现：
 
 ```powershell
-# 1. 在空 MySQL 实例上建表并生成固定随机种子的基线测试数据（含 >=2,200 名可用测试用户与 5371/5375 基线场次）
+# 1. 初始化独立的基线种子库 localhub_seed（默认不触碰开发库 localhub；若数据库非空默认拒绝覆盖，重置需显式加 --reset）
 python scripts/seed-baseline-data.py
 
 # 2. 打包可执行 Spring Boot Jar（跳过单测以加速构建）
 mvn package -DskipTests
 
-# 3. 安装编排脚本所需的轻量 Python 驱动（如尚未安装）
-pip install pymysql redis requests pyyaml psutil
+# 3. （可选）40 秒快速冒烟：验证 ADMIN JWT 鉴权、热点场次登记进入 READY、并行采样及资源清理（支持 uv 自动加载 PEP 723 依赖）
+uv run --no-project benchmarks/http-hot-reservation/run_benchmark.py --source-schema localhub_seed --smoke-only
 
-# 4. 一键运行隔离环境 50/100/200 并发交叉压测与同账号并发对账（结束后自动清理临时库与容器）
-python benchmarks/http-hot-reservation/run_benchmark.py
+# 4. 一键运行完整 27 场次（50/100/200 并发交叉压测 + 同账号并发对账），输出 reproduced_rounds.csv 与 reproduced_summary.csv
+uv run --no-project benchmarks/http-hot-reservation/run_benchmark.py --source-schema localhub_seed
 ```
 
-> 默认读取根目录 `application-secret.yml` 或环境变量 `LOCALHUB_DB_USERNAME` / `LOCALHUB_DB_PASSWORD` 连接本地 MySQL（`127.0.0.1:3306`），压测期间仅克隆临时数据库 `localhub_bench_<12位hex>`，不污染主库 `localhub`，结束后自动 `DROP DATABASE` 并停止 `7401–7403` / `localhub-hot-it` 容器。
+> 默认读取根目录 `application-secret.yml` 或环境变量 `LOCALHUB_DB_USERNAME` / `LOCALHUB_DB_PASSWORD` 连接本地 MySQL（`127.0.0.1:3306`）。压测从 `localhub_seed` 克隆独立临时库 `localhub_bench_<12位hex>`，不修改源库，结束后自动 `DROP DATABASE` 并停止 `7401–7403` / `localhub-hot-it` 容器。
 
 ## 3. 实验规格与核心指标字段对照
 

@@ -159,7 +159,11 @@ ON DUPLICATE KEY UPDATE
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--schema", default="localhub", help="Target MySQL database name (default: localhub)")
+    parser.add_argument(
+        "--schema",
+        default="localhub_seed",
+        help="Target MySQL database name (default: localhub_seed, isolated from dev 'localhub')",
+    )
     parser.add_argument("--port", type=int, default=3306)
     parser.add_argument("--user", default=None, help="MySQL user (defaults to LOCALHUB_DB_USERNAME or root)")
     parser.add_argument("--login-path", default=None, help="MySQL login-path saved via mysql_config_editor")
@@ -167,11 +171,20 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     parser.add_argument("--skip-ddl", action="store_true", help="Skip applying schema.sql before seeding rows")
     parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Explicitly allow overwriting existing baseline rows in a test schema",
+    )
+    parser.add_argument(
+        "--force-main",
+        action="store_true",
+        help="Required alongside --reset or --drop-schema when operating on the 'localhub' schema",
+    )
+    parser.add_argument(
         "--drop-schema",
         action="store_true",
-        help="Drop the target test schema instead of seeding (refuses to drop 'localhub' unless --force-drop-main)",
+        help="Drop the target test schema instead of seeding",
     )
-    parser.add_argument("--force-drop-main", action="store_true", help="Allow dropping default 'localhub' schema")
     args = parser.parse_args()
 
     if not SCHEMA_NAME_RE.fullmatch(args.schema):
@@ -201,13 +214,38 @@ def main() -> None:
         return res.stdout.strip()
 
     if args.drop_schema:
-        if args.schema == "localhub" and not args.force_drop_main:
-            raise SystemExit("Refusing to drop default 'localhub' schema without --force-drop-main.")
+        if args.schema == "localhub" and not args.force_main:
+            raise SystemExit("Refusing to drop 'localhub' schema without --force-main.")
         run_mysql(f"DROP DATABASE IF EXISTS `{args.schema}`;")
         print(f"Dropped schema `{args.schema}`.")
         return
 
     run_mysql(f"CREATE DATABASE IF NOT EXISTS `{args.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;")
+    existing_tables = int(
+        run_mysql(
+            f"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{args.schema}' AND table_name IN ('app_user', 'activity', 'reservation_order');"
+        )
+        or "0"
+    )
+    if existing_tables == 3:
+        existing_rows = int(
+            run_mysql(
+                "SELECT (SELECT COUNT(*) FROM app_user) + (SELECT COUNT(*) FROM activity) + (SELECT COUNT(*) FROM reservation_order);",
+                database=args.schema,
+            )
+            or "0"
+        )
+        if existing_rows > 0:
+            if not args.reset:
+                raise SystemExit(
+                    f"Refusing to overwrite non-empty schema `{args.schema}` ({existing_rows} rows). "
+                    "Pass --reset for a dedicated test schema, or specify a fresh --schema."
+                )
+            if args.schema == "localhub" and not args.force_main:
+                raise SystemExit(
+                    "Refusing to reset dev schema `localhub` without explicit --reset --force-main."
+                )
+
     if not args.skip_ddl:
         ddl = SCHEMA_SQL.read_text(encoding="utf-8")
         run_mysql(ddl, database=args.schema)

@@ -39,7 +39,15 @@ public class Load {
     }
 
     static ObjectName bean(String pattern) throws Exception {
-        return m.queryNames(new ObjectName(pattern), null).iterator().next();
+        ObjectName query = new ObjectName(pattern);
+        for (int attempt = 0; attempt < 50; attempt++) {
+            var found = m.queryNames(query, null);
+            if (!found.isEmpty()) {
+                return found.iterator().next();
+            }
+            Thread.sleep(100);
+        }
+        throw new IllegalStateException("MBean not registered: " + pattern);
     }
 
     static String timeout() {
@@ -99,17 +107,23 @@ public class Load {
                 out(System.nanoTime());
                 continue;
             }
+            if (line.startsWith("token ")) {
+                String[] p = line.split(" ");
+                out(issuer.issueAccessToken(Long.valueOf(p[1]), SystemRole.valueOf(p[2]), Long.parseLong(p[3])).getTokenValue());
+                continue;
+            }
             if (line.equals("exit")) break;
             String[] a = line.split(" ");
             int c = Integer.parseInt(a[0]), n = Integer.parseInt(a[1]);
             boolean hot = a[2].equals("B");
             String sid = a[3];
+            boolean singleUser = a[4].startsWith("C");
             boolean replay = a[4].equals("C2-B");
             HttpRequest[] requests = new HttpRequest[n];
             String[] ids = new String[n];
             String t = "";
             for (int i = 0; i < n; i++) {
-                if (n > 50 || i == 0) {
+                if (!singleUser || i == 0) {
                     var u = in.readLine().split(" ");
                     t = issuer.issueAccessToken(Long.valueOf(u[0]), SystemRole.USER, Long.parseLong(u[1])).getTokenValue();
                 }

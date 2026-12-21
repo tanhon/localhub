@@ -15,13 +15,14 @@
 ## 跨服务交互架构与安全边界
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 360}}}%%
 flowchart LR
-    Browser["浏览器前端 / SSE"] -- "HttpOnly Cookie + X-CSRF-Token" --> BFF["FastAPI 同源 BFF"]
-    BFF -- "内存会话持有 JWT" --> Graph["LangGraph 四节点状态图"]
-    BFF -- "确定性确认/拒绝路由 (物理隔离于 LLM)" --> JavaConfirm["Java /api/agent-actions/{id}/confirm|reject"]
-    Graph -- "只读工具 + prepare_action" --> JavaAPI["Java 核心业务 API (8080)"]
-    Graph -- "search_rules" --> Hybrid["Hybrid RAG 编排器 (BM25 + Qdrant + RRF + Rerank)"]
-    JavaRule["Java 规则治理 (ruledocument)"] -- "事务外同步 /internal/v1/rules/*" --> Hybrid
+    Browser["浏览器前端<br/>(SSE 流式)"] -- "HttpOnly Cookie<br/>+ X-CSRF-Token" --> BFF["FastAPI 同源 BFF"]
+    BFF -- "内存会话持有 JWT" --> Graph["LangGraph<br/>四节点状态图"]
+    BFF -- "确定性确认与拒绝<br/>(物理隔离于 LLM)" --> JavaConfirm["Java 确认/拒绝接口<br/>(/api/agent-actions/{id})"]
+    Graph -- "只读查询工具<br/>+ prepare_action" --> JavaAPI["Java 核心业务 API<br/>(端口 8080)"]
+    Graph -- "search_rules" --> Hybrid["Hybrid RAG 编排器<br/>(BM25 + Qdrant + RRF + 重排)"]
+    JavaRule["Java 规则版本治理<br/>(ruledocument)"] -- "事务外向量同步<br/>/internal/v1/rules/*" --> Hybrid
 ```
 
 ### 1. 服务端会话隔离与 5 分钟待确认操作闭环
@@ -36,13 +37,14 @@ flowchart LR
 ### 2. LangGraph 编排、跨端状态同步与回答约束
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 360}}}%%
 flowchart TD
-    Start(["用户输入"]) --> Reconcile["回合前读时对账 (并发回查近期 PENDING 操作最新终态)"]
-    Reconcile --> Prepare["prepare_context (组装系统提示词与瞬态近因锚点)"]
-    Prepare --> Model["call_model (工具选择 / 参数自纠偏 / 检索依据校验)"]
-    Model -- "存在工具调用或触发强制补查" --> Tools["run_tools (执行只读查询 / 规则检索 / 生成待确认卡)"]
+    Start(["用户输入"]) --> Reconcile["回合前读时对账<br/>并发回查近期 PENDING 操作终态"]
+    Reconcile --> Prepare["prepare_context<br/>组装系统提示词与瞬态近因锚点"]
+    Prepare --> Model["call_model<br/>工具选择 / 参数纠偏 / 检索依据校验"]
+    Model -- "存在工具调用<br/>或触发强制补查" --> Tools["run_tools<br/>只读查询 / 规则检索 / 生成待确认卡"]
     Tools --> Model
-    Model -- "无工具调用且校验通过" --> Finalize["finalize_response (输出脱敏、去重引用下发与持久化)"]
+    Model -- "无工具调用<br/>且校验通过" --> Finalize["finalize_response<br/>输出脱敏、去重引用下发与持久化"]
 ```
 
 - **跨端状态同步（Read-Time Context Reconciliation）**：针对用户在主站完成确认/取消后回到聊天窗口继续提问导致的上下文过期问题，每轮进入状态图前以 `1.5 s` 软超时并发回查会话内近期未决操作的最新终态，并以非持久化瞬态消息补入当轮上下文，既消除近因偏差又不污染历史 Checkpoint。

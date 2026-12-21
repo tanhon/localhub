@@ -20,31 +20,32 @@
 ## 系统架构图
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 360}}}%%
 flowchart TB
-    Client["HTTP 客户端 / Vue 3 主站"] --> Java["Spring Boot 核心服务 (8080)"]
-    ChatClient["智能助手交互页 (SSE)"] --> BFF["FastAPI 同源 BFF (8000)"]
+    Client["HTTP 客户端<br/>Vue 3 主站"] --> Java["Spring Boot 核心服务<br/>(端口 8080)"]
+    ChatClient["智能助手交互页<br/>(SSE 流式)"] --> BFF["FastAPI 同源 BFF<br/>(端口 8000)"]
 
     BFF --> Graph["LangGraph 状态图"]
-    BFF -- "用户显式确认 / 拒绝" --> AgentLedger["Agent 待确认账本 (agentaction)"]
-    Graph -- "只读工具 / prepare_action" --> Java
-    Graph -- "search_rules" --> HybridRAG["Hybrid RAG (BM25 + Qdrant + RRF + Rerank)"]
+    BFF -- "用户显式确认/拒绝" --> AgentLedger["Agent 待确认账本<br/>(agentaction)"]
+    Graph -- "只读查询工具<br/>prepare_action" --> Java
+    Graph -- "search_rules" --> HybridRAG["Hybrid RAG 混合检索<br/>(BM25 + Qdrant + RRF + 重排)"]
 
-    Java --> Auth["身份认证 (双 Token + Redis 同槽撤销)"]
+    Java --> Auth["身份认证与会话撤销<br/>(双 Token + Redis 同槽)"]
     Java --> Normal["普通预约与候补转正"]
     Java --> Hot["热点预约受理与维护"]
-    Java --> RuleGov["规则不可变版本治理 (ruledocument)"]
+    Java --> RuleGov["规则不可变版本治理<br/>(ruledocument)"]
     Java --> AgentLedger
 
     Normal --> MySQL[("MySQL 业务权威库")]
     Normal --> Outbox["Transactional Outbox"]
-    Outbox --> RabbitMQ["RabbitMQ (AMQP 5672 / 死信归档)"]
+    Outbox --> RabbitMQ["RabbitMQ 普通队列<br/>(AMQP 5672 / 死信归档)"]
 
-    Hot --> Redis[("Redis 8 Cluster (Lua 同槽预占)")]
-    Hot --> Stream["RabbitMQ Stream (5552–5554 三副本)"]
-    Stream --> Consumer["单活顺序消费者 (consumer_fence)"]
+    Hot --> Redis[("Redis 8 Cluster<br/>(Lua 同槽预占)")]
+    Hot --> Stream["RabbitMQ Stream<br/>(5552–5554 三副本)"]
+    Stream --> Consumer["单活顺序消费者<br/>(consumer_fence)"]
     Consumer --> MySQL
-    Hot -. "定时拉取未同步结果 → 逐条 Lua 结算 → 批量回写标记" .-> MySQL
-    Hot -. "逐条 Lua 结算预占与终态" .-> Redis
+    Hot -. "拉取未同步结果<br/>批量回写同步标记" .-> MySQL
+    Hot -. "逐条 Lua 结算<br/>预占与终态" .-> Redis
 
     Auth --> Redis
     RuleGov --> MySQL
@@ -82,7 +83,7 @@ sequenceDiagram
     S-->>C: HTTP 202 Accepted (status: ACCEPTED)
 
     M->>Consumer: 按 offset 顺序消费命令
-    Consumer->>D: 校验 consumer_fence，单事务写订单 + hot_command_result(redis_synced=0) + outbox_event
+    Consumer->>D: 校验 consumer_fence，单事务写订单<br/>+ hot_command_result(redis_synced=0) + outbox_event
 
     Maint->>D: 查询 redis_synced=0 的待同步结果
     loop 逐条处理当前代次结果
